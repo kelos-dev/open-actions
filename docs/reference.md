@@ -88,6 +88,17 @@ revocation, or unauthorized response prevents that installation client from
 reusing cached files. Branches, tags, and other revision expressions are fetched
 from GitHub on each file read, and failed fetches are not cached.
 
+The controller flag `--workers` sets the maximum number of concurrent
+reconciliations **per controller**. It defaults to four and must be a positive
+integer. Set `controller.workers` to configure it through Helm.
+Within each Project, only one Runner at a time can claim work from a queue
+that includes a matching matrix job. Workers can start and observe assigned
+jobs concurrently. WorkflowRun workers reconcile different
+repositories concurrently within a Project. GitHub status workers can
+report different commits concurrently and serialize reports for the same
+repository, commit, and workflow path. The Helm deployment enables leader
+election. Enable `--leader-elect` when running multiple controller replicas.
+
 `--max-job-timeout` is the cluster-wide upper bound for workflow job execution
 and defaults to `6h`. It must be a positive whole number of minutes. The Helm
 chart configures it through `controller.maxJobTimeout`.

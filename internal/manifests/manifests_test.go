@@ -476,3 +476,20 @@ func TestArchivedLogConfiguration(t *testing.T) {
 		}
 	}
 }
+
+func TestControllerWorkerArgument(t *testing.T) {
+	chart := Chart()
+	data, err := fs.ReadFile(chart, "values.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var values map[string]any
+	if err := yaml.Unmarshal(data, &values); err != nil {
+		t.Fatal(err)
+	}
+	values["controller"].(map[string]any)["workers"] = 8
+	args := renderWorkloadPodSpec(t, chart, "templates/deployment.yaml", values).Containers[0].Args
+	if !slices.Contains(args, "--workers=8") {
+		t.Fatalf("controller arguments = %v, want --workers=8", args)
+	}
+}

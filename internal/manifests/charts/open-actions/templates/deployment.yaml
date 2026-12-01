@@ -31,6 +31,7 @@ spec:
           imagePullPolicy: {{ .Values.controller.image.pullPolicy }}
           args:
             - --leader-elect=true
+            - {{ printf "--workers=%d" (int64 .Values.controller.workers) | quote }}
             - {{ printf "--github-api-url=%s" .Values.controller.githubAPIURL | quote }}
             - {{ printf "--github-server-url=%s" .Values.controller.githubServerURL | quote }}
             {{- if .Values.controller.actionCloneBaseURL }}

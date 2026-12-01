@@ -30,7 +30,6 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 )
@@ -55,7 +54,6 @@ const (
 	resourceNameMaxLength     = 63
 	workflowRunDigestLength   = 20
 	deliveryRetention         = 24 * time.Hour
-	maxConcurrentDeliveries   = 4
 )
 
 type queuedDelivery struct {
@@ -957,7 +955,6 @@ func (r *DeliveryReconciler) SetupWithManager(manager ctrl.Manager) error {
 	}
 	return ctrl.NewControllerManagedBy(manager).
 		For(&corev1.ConfigMap{}, builder.OnlyMetadata, builder.WithPredicates(predicate.NewPredicateFuncs(isWebhookDelivery))).
-		WithOptions(controller.Options{MaxConcurrentReconciles: maxConcurrentDeliveries}).
 		Complete(r)
 }
 

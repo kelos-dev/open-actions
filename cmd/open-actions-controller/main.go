@@ -30,6 +30,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	controllermetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -104,9 +105,13 @@ func runManager(arguments []string) error {
 		workflowRunTTLSecondsAfterFinished = &parsed
 		return nil
 	})
+	workers := flags.Int("workers", 4, "Maximum concurrent reconciliations per controller")
 	leaderElection := flags.Bool("leader-elect", false, "Use leader election for the controller manager")
 	if err := flags.Parse(arguments); err != nil {
 		return err
+	}
+	if *workers < 1 {
+		return errors.New("--workers must be positive")
 	}
 	if *maxJobTimeout < time.Minute || *maxJobTimeout%time.Minute != 0 {
 		return fmt.Errorf("max job timeout must be a positive whole number of minutes")
@@ -175,8 +180,9 @@ func runManager(arguments []string) error {
 		return fmt.Errorf("load Kubernetes configuration: %w", err)
 	}
 	controllerManager, err := ctrl.NewManager(configuration, ctrl.Options{
-		Scheme: scheme,
-		Cache:  controllerCacheOptions(),
+		Controller: config.Controller{MaxConcurrentReconciles: *workers},
+		Scheme:     scheme,
+		Cache:      controllerCacheOptions(),
 		Client: client.Options{Cache: &client.CacheOptions{
 			DisableFor: []client.Object{&corev1.Secret{}},
 		}},

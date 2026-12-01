@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	actionsv1alpha1 "github.com/kelos-dev/open-actions/api/v1alpha1"
@@ -118,6 +119,7 @@ func (e *projectValuesUnavailableError) Unwrap() error {
 }
 
 type WorkflowRunReconciler struct {
+	activeRepositories sync.Map
 	client.Client
 	APIReader          client.Reader
 	GitHub             *githubclient.Client
@@ -139,6 +141,18 @@ func (r *WorkflowRunReconciler) Reconcile(ctx context.Context, request ctrl.Requ
 	run := &actionsv1alpha1.WorkflowRun{}
 	if err := r.Get(ctx, request.NamespacedName, run); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	// Runs in one repository can replace pending concurrency members and
+	// preserve the same webhook snapshot during reruns.
+	if source := run.Spec.Source.GitHub; source != nil {
+		key := struct {
+			project      client.ObjectKey
+			repositoryID int64
+		}{client.ObjectKey{Namespace: run.Namespace, Name: run.Spec.ProjectRef.Name}, source.Repository.ID}
+		if _, busy := r.activeRepositories.LoadOrStore(key, struct{}{}); busy {
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
+		defer r.activeRepositories.Delete(key)
 	}
 	var rerunPrevious *actionsv1alpha1.WorkflowRun
 	if run.Spec.Rerun != nil && !terminalRun(run) {

@@ -43,6 +43,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
@@ -5021,4 +5022,71 @@ func TestMatrixFailFastCancelsOnlyUnfinishedSiblings(t *testing.T) {
 	if result := meta.FindStatusCondition(stored(failed.Name).Status.Conditions, actionsv1alpha1.WorkflowJobConditionSucceeded); result == nil || result.Reason != "JobFailed" {
 		t.Fatalf("triggering failure = %#v", result)
 	}
+}
+
+func TestWorkflowRunWorkersShareRepositoryScope(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	newRun := func(name string, repositoryID int64) *actionsv1alpha1.WorkflowRun {
+		return &actionsv1alpha1.WorkflowRun{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: name, UID: types.UID(name)},
+			Spec: actionsv1alpha1.WorkflowRunSpec{ProjectRef: corev1.LocalObjectReference{Name: "project"},
+				Source: actionsv1alpha1.WorkflowRunSource{Type: actionsv1alpha1.SourceTypeGitHub, GitHub: &actionsv1alpha1.GitHubWorkflowRunSource{
+					Repository: actionsv1alpha1.GitHubRepository{ID: repositoryID},
+				}},
+			},
+			Status: actionsv1alpha1.WorkflowRunStatus{Conditions: []metav1.Condition{{Type: actionsv1alpha1.WorkflowRunConditionSucceeded, Status: metav1.ConditionTrue}}},
+		}
+	}
+	first, sibling, other := newRun("first", 1), newRun("sibling", 1), newRun("other", 2)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	cluster := fake.NewClientBuilder().WithScheme(runnerTestScheme(t)).WithObjects(first, sibling, other).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if obj.GetName() == first.Name {
+					close(started)
+					select {
+					case <-release:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+				return c.Patch(ctx, obj, patch, opts...)
+			},
+		}).Build()
+	r := &WorkflowRunReconciler{Client: cluster, APIReader: cluster}
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.Reconcile(ctx, requestFor(first))
+		done <- err
+	}()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("first reconcile returned before updating lineage: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if result, err := r.Reconcile(ctx, requestFor(sibling)); err != nil || result.RequeueAfter <= 0 {
+		t.Fatalf("same repository reconcile = %v, %v", result, err)
+	}
+	checkLineage := func(run *actionsv1alpha1.WorkflowRun) {
+		t.Helper()
+		if _, err := r.Reconcile(ctx, requestFor(run)); err != nil {
+			t.Fatal(err)
+		}
+		if err := cluster.Get(ctx, client.ObjectKeyFromObject(run), run); err != nil {
+			t.Fatal(err)
+		}
+		if run.Labels[actionsv1alpha1.LabelWorkflowRunRootUID] != string(run.UID) {
+			t.Fatalf("WorkflowRun %q has no lineage label", run.Name)
+		}
+	}
+	checkLineage(other)
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	checkLineage(sibling)
 }
