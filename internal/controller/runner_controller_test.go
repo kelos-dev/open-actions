@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,6 +36,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
@@ -952,6 +954,30 @@ func TestRunnerClaimsOldestMatchingWorkflowJobInProject(t *testing.T) {
 		WithObjects(runnerObject, project, run, matching, newer, wrongProject, wrongLabels).
 		Build()
 	reconciler := &RunnerReconciler{Client: clusterClient, APIReader: clusterClient}
+	reconciler.Client = interceptor.NewClient(clusterClient, interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, c client.Client, subresource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			job := &actionsv1alpha1.WorkflowJob{}
+			if err := c.Get(ctx, client.ObjectKeyFromObject(obj), job); err != nil {
+				return err
+			}
+			job.Annotations["example.com/updated"] = "true"
+			if err := c.Update(ctx, job); err != nil {
+				return err
+			}
+			return c.SubResource(subresource).Patch(ctx, obj, patch, opts...)
+		},
+	})
+	if job, err := reconciler.claimWorkflowJob(t.Context(), runnerObject, project); job != nil || !errors.Is(err, errAssignmentChanged) {
+		t.Fatalf("conflicting claim = %v, %v", job, err)
+	}
+	released := &actionsv1alpha1.Runner{}
+	if err := clusterClient.Get(t.Context(), client.ObjectKeyFromObject(runnerObject), released); err != nil {
+		t.Fatal(err)
+	}
+	if released.Status.WorkflowJobRef != nil {
+		t.Fatalf("Runner retained conflicting claim: %v", released.Status.WorkflowJobRef)
+	}
+	reconciler.Client = clusterClient
 	claimed, err := reconciler.claimWorkflowJob(context.Background(), runnerObject, project)
 	if err != nil {
 		t.Fatal(err)
@@ -1025,18 +1051,66 @@ func TestMatrixMaxParallelLimitsRunnerClaims(t *testing.T) {
 			},
 		})
 	}
+
+	independentRunner := runner1.DeepCopy()
+	independentRunner.Name = "runner-independent"
+	independentRunner.UID = types.UID(independentRunner.Name)
+	independentRunner.Spec.Labels = []string{"windows"}
+	independentJob := jobs[0].DeepCopy()
+	independentJob.Name = "lint"
+	independentJob.Spec.JobID = "lint"
+	independentJob.Spec.Matrix = nil
+	independentJob.Spec.RunsOn = []string{"windows"}
 	clusterClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithIndex(&actionsv1alpha1.WorkflowJob{}, workflowJobQueuedIndex, indexQueuedWorkflowJob).
 		WithIndex(&actionsv1alpha1.WorkflowJob{}, workflowJobProjectNameIndex, indexWorkflowJobProjectName).
 		WithStatusSubresource(&actionsv1alpha1.Runner{}, &actionsv1alpha1.WorkflowJob{}).
-		WithObjects(project, run, runner1, runner2, jobs[0], jobs[1]).
+		WithObjects(project, run, runner1, runner2, jobs[0], jobs[1], independentRunner, independentJob).
 		Build()
 	reconciler := &RunnerReconciler{Client: clusterClient, APIReader: clusterClient}
 
-	first, err := reconciler.claimWorkflowJob(context.Background(), runner1, project)
-	if err != nil {
-		t.Fatal(err)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	counted := make(chan struct{})
+	release := make(chan struct{})
+	var paused atomic.Bool
+	reconciler.APIReader = interceptor.NewClient(clusterClient, interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			err := c.List(ctx, list, opts...)
+			if _, ok := list.(*actionsv1alpha1.WorkflowJobList); ok && paused.CompareAndSwap(false, true) {
+				close(counted)
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			return err
+		},
+	})
+	firstClaim := make(chan *actionsv1alpha1.WorkflowJob, 1)
+	go func() {
+		first, err := reconciler.claimWorkflowJob(ctx, runner1, project)
+		if err != nil {
+			t.Errorf("first claim: %v", err)
+		}
+		firstClaim <- first
+	}()
+	select {
+	case <-counted:
+	case <-ctx.Done():
+		t.Fatal("first Runner did not count active matrix jobs")
+	}
+	competing, err := reconciler.claimWorkflowJob(ctx, runner2, project)
+	independent, independentErr := reconciler.claimWorkflowJob(ctx, independentRunner, project)
+	close(release)
+	first := <-firstClaim
+	if independentErr != nil || independent == nil || independent.Name != independentJob.Name {
+		t.Fatalf("independent claim = %v, %v", independent, independentErr)
+	}
+	if competing != nil || !errors.Is(err, errClaimInProgress) {
+		t.Fatalf("overlapping claim = %v, %v", competing, err)
 	}
 	if first == nil || first.Name != jobs[0].Name {
 		t.Fatalf("first claim = %#v", first)
@@ -1277,7 +1351,7 @@ func TestRunnerDoesNotClaimAnotherJobWhenLiveStatusIsBusy(t *testing.T) {
 	reconciler := &RunnerReconciler{Client: cachedClient, APIReader: liveReader}
 
 	claimed, err := reconciler.claimWorkflowJob(context.Background(), runnerObject, project)
-	if !errors.Is(err, errRunnerAlreadyAssigned) || claimed != nil {
+	if !errors.Is(err, errAssignmentChanged) || claimed != nil {
 		t.Fatalf("claimWorkflowJob() = %#v, %v", claimed, err)
 	}
 	stored := &actionsv1alpha1.WorkflowJob{}

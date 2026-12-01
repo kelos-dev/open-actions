@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -1488,5 +1489,78 @@ func TestGitHubStatusEventsUseCachedIndex(t *testing.T) {
 	}
 	if keys := indexWorkflowRunGitHubStatusKey(&actionsv1alpha1.WorkflowRun{}); len(keys) != 0 {
 		t.Fatalf("index for run without status identity = %v", keys)
+	}
+}
+
+func TestConcurrentGitHubStatusReportsAfterLeaseExpiry(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var first atomic.Bool
+	var posts atomic.Int32
+	reporter, _, cluster, original, build, _ := githubStatusTestControllers(t, func(w http.ResponseWriter, r *http.Request) {
+		if first.CompareAndSwap(false, true) {
+			close(started)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return
+			}
+		}
+		fmt.Fprintf(w, `{"id":%d}`, posts.Add(1))
+	})
+	var offset atomic.Int64
+	reporter.Now = func() time.Time { return time.Now().Add(time.Duration(offset.Load())) }
+	report := func(run *actionsv1alpha1.WorkflowRun) (ctrl.Result, error) {
+		return reporter.Reconcile(ctx, requestFor(run))
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := report(original)
+		done <- err
+	}()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("report finished before first POST: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	offset.Store(int64(2 * githubStatusLeaseDuration))
+	createRun := func(name, sha string) *actionsv1alpha1.WorkflowRun {
+		t.Helper()
+		run := original.DeepCopy()
+		run.ObjectMeta = metav1.ObjectMeta{Name: name, Namespace: original.Namespace, UID: types.UID(name), CreationTimestamp: metav1.Now(), Finalizers: []string{workflowRunGitHubStatusFinalizer}}
+		run.Spec.Source.GitHub.Revision.SHA = sha
+		if err := cluster.Create(ctx, run); err != nil {
+			t.Fatal(err)
+		}
+		job := build.DeepCopy()
+		job.ObjectMeta = metav1.ObjectMeta{Name: name + "-build", Namespace: run.Namespace, Labels: map[string]string{actionsv1alpha1.LabelWorkflowRunUID: string(run.UID)}}
+		job.Spec.WorkflowRunRef.Name = name
+		if err := cluster.Create(ctx, job); err != nil {
+			t.Fatal(err)
+		}
+		return run
+	}
+	newer := createRun("newer", original.Spec.Source.GitHub.Revision.SHA)
+	if result, err := report(newer); err != nil || result.RequeueAfter <= 0 || posts.Load() != 0 {
+		t.Fatalf("overlapping report = %v, %v, completed POSTs = %d", result, err, posts.Load())
+	}
+	other := createRun("other", strings.Repeat("b", 40))
+	if _, err := report(other); err != nil || posts.Load() != 1 {
+		t.Fatalf("independent report error = %v, completed POSTs = %d", err, posts.Load())
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	before := posts.Load()
+	if _, err := report(newer); err != nil || posts.Load() != before+1 {
+		t.Fatalf("new owner report error = %v, completed POSTs = %d", err, posts.Load())
+	}
+	if _, err := report(original); err != nil || posts.Load() != before+1 {
+		t.Fatalf("superseded report error = %v, completed POSTs = %d", err, posts.Load())
 	}
 }

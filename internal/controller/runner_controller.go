@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	actionsv1alpha1 "github.com/kelos-dev/open-actions/api/v1alpha1"
@@ -37,8 +38,9 @@ import (
 )
 
 var (
-	errRunnerAlreadyAssigned = errors.New("runner is already assigned a WorkflowJob")
-	jobResultVersion         = strconv.Itoa(runner.ResultVersion)
+	errClaimInProgress   = errors.New("another Runner is claiming a job in this Project")
+	errAssignmentChanged = errors.New("Runner or WorkflowJob assignment changed")
+	jobResultVersion     = strconv.Itoa(runner.ResultVersion)
 )
 
 const (
@@ -100,6 +102,7 @@ func (e *runnerExecutionConfigurationError) Unwrap() error {
 }
 
 type RunnerReconciler struct {
+	claimingProjects sync.Map
 	client.Client
 	APIReader                client.Reader
 	GitHub                   *githubclient.Client
@@ -244,7 +247,10 @@ func (r *RunnerReconciler) Reconcile(ctx context.Context, request ctrl.Request) 
 	if workflowJob == nil {
 		workflowJob, err = r.claimWorkflowJob(ctx, runnerObject, project)
 		if err != nil {
-			if errors.Is(err, errRunnerAlreadyAssigned) {
+			if errors.Is(err, errClaimInProgress) {
+				return ctrl.Result{RequeueAfter: time.Second}, nil
+			}
+			if errors.Is(err, errAssignmentChanged) {
 				return ctrl.Result{Requeue: true}, nil
 			}
 			return ctrl.Result{}, err
@@ -369,7 +375,15 @@ func (r *RunnerReconciler) claimWorkflowJob(ctx context.Context, runnerObject *a
 	matrixActivity := map[string]int32{}
 	failedMatrixGroups := map[string]struct{}{}
 	for index := range jobs.Items {
-		if jobs.Items[index].Spec.Matrix != nil {
+		job := &jobs.Items[index]
+		if job.Spec.Matrix != nil && runnerLabelsMatch(runnerObject.Spec.Labels, job.Spec.RunsOn) {
+			// Matrix capacity is shared across Runners. Hold admission until the job
+			// assignment is visible to the next live matrix count.
+			key := client.ObjectKeyFromObject(project)
+			if _, busy := r.claimingProjects.LoadOrStore(key, struct{}{}); busy {
+				return nil, errClaimInProgress
+			}
+			defer r.claimingProjects.Delete(key)
 			var err error
 			matrixActivity, failedMatrixGroups, err = r.matrixJobState(ctx, runnerObject.Namespace, project)
 			if err != nil {
@@ -450,14 +464,18 @@ func (r *RunnerReconciler) claimWorkflowJob(ctx context.Context, runnerObject *a
 		return nil, fmt.Errorf("Runner %q was recreated before claiming a WorkflowJob", runnerObject.Name)
 	}
 	if !currentRunner.DeletionTimestamp.IsZero() || currentRunner.Status.WorkflowJobRef != nil {
-		return nil, errRunnerAlreadyAssigned
+		return nil, errAssignmentChanged
 	}
 	if err := r.updateRunnerStatus(ctx, currentRunner, metav1.ConditionTrue, "Ready", "Runner is operational", jobRef); err != nil {
 		return nil, err
 	}
 	queuedAt := workflowJobQueueStartedAt(workflowJob, plannedRuns[workflowJob.Spec.WorkflowRunRef.Name])
 	if err := r.assignWorkflowJob(ctx, workflowJob, runnerObject.Name, queuedAt); err != nil {
-		return nil, errors.Join(err, r.releaseRunnerClaim(ctx, currentRunner, workflowJob.Name))
+		releaseErr := r.releaseRunnerClaim(ctx, currentRunner, workflowJob.Name)
+		if releaseErr == nil && apierrors.IsConflict(err) {
+			return nil, errAssignmentChanged
+		}
+		return nil, errors.Join(err, releaseErr)
 	}
 	return workflowJob, nil
 }

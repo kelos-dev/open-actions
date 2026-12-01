@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	actionsv1alpha1 "github.com/kelos-dev/open-actions/api/v1alpha1"
@@ -46,6 +47,7 @@ var errGitHubProjectIdentityMismatch = errors.New("GitHub reporting Project iden
 // GitHubStatusReconciler publishes job statuses and workflow validation results
 // independently of workflow execution.
 type GitHubStatusReconciler struct {
+	activeReports sync.Map
 	client.Client
 	APIReader  client.Reader
 	GitHub     *githubclient.Client
@@ -64,6 +66,14 @@ func (r *GitHubStatusReconciler) Reconcile(ctx context.Context, request ctrl.Req
 	}
 	if !controllerutil.ContainsFinalizer(run, workflowRunGitHubStatusFinalizer) {
 		return ctrl.Result{}, nil
+	}
+	// A report batch can outlive its persisted lease. Keep competing reports
+	// out of the ownership and publishing paths until this worker returns.
+	if key := githubStatusKey("", run); key != "" {
+		if _, busy := r.activeReports.LoadOrStore(key, struct{}{}); busy {
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
+		defer r.activeReports.Delete(key)
 	}
 	if !run.DeletionTimestamp.IsZero() {
 		return r.finalizeGitHubStatus(ctx, run)

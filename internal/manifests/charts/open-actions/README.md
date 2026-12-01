@@ -137,6 +137,7 @@ controller:
 | `controller.githubAPIURL` | `https://api.github.com/` | Base URL for the GitHub API |
 | `controller.githubServerURL` | `https://github.com` | GitHub web-server URL exposed to workflows |
 | `controller.actionCloneBaseURL` | `""` | Base URL used to clone external action repositories; defaults to `controller.githubServerURL` when empty |
+| `controller.workers` | `4` | Maximum concurrent reconciliations per controller. Must be a positive integer. |
 | `controller.maxJobTimeout` | `6h` | Maximum execution timeout available to workflow jobs, expressed in whole hours and minutes such as `1h30m`; longer `timeout-minutes` values are capped |
 | `controller.workflowRunTTLSecondsAfterFinished` | `null` | Default `spec.ttlSecondsAfterFinished` for generated WorkflowRuns; `null` retains them indefinitely |
 | `controller.resources` | CPU `50m`/`1`, memory `64Mi`/`256Mi` | Kubernetes resource requests and limits for the controller container |

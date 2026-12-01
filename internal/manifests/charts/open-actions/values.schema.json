@@ -26,7 +26,7 @@
     "controller": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["image", "githubAPIURL", "githubServerURL", "actionCloneBaseURL", "maxJobTimeout", "workflowRunTTLSecondsAfterFinished", "resources"],
+      "required": ["image", "githubAPIURL", "githubServerURL", "actionCloneBaseURL", "maxJobTimeout", "workers", "workflowRunTTLSecondsAfterFinished", "resources"],
       "properties": {
         "image": {
           "type": "object",
@@ -44,6 +44,7 @@
         "githubAPIURL": {"type": "string", "minLength": 1, "maxLength": 2048},
         "githubServerURL": {"type": "string", "minLength": 1, "maxLength": 2048},
         "actionCloneBaseURL": {"type": "string", "maxLength": 2048},
+        "workers": {"type": "integer", "minimum": 1, "maximum": 2147483647},
         "maxJobTimeout": {"type": "string", "minLength": 2, "maxLength": 32, "pattern": "^([1-9][0-9]*h([0-9]+m)?|(0h)?[1-9][0-9]*m)$"},
         "workflowRunTTLSecondsAfterFinished": {"type": ["integer", "null"], "minimum": 0, "maximum": 2147483647},
         "resources": {"$ref": "#/definitions/containerResources"}
