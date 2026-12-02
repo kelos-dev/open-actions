@@ -2160,6 +2160,9 @@ its headless Service governs Pod identity, while workflow jobs use the separate
 uploads or cleanup. The artifact service does not use the Kubernetes API and
 its service account token is not mounted.
 
+The startup probe gives the artifact server about five minutes to finish
+cleanup and respond on `/healthz` before Kubernetes restarts the container.
+
 The controller and artifact service share an artifact credential signing key.
 By default, the chart generates that key in the
 `open-actions-artifact-auth` Secret. Set `artifacts.signingKeySecretName` and
