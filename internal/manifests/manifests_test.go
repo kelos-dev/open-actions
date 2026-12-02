@@ -58,6 +58,29 @@ func TestWorkloadTemplatesUseConfiguredResources(t *testing.T) {
 	}
 }
 
+func TestArtifactStartupProbe(t *testing.T) {
+	chart := Chart()
+	data, err := fs.ReadFile(chart, "values.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var values map[string]any
+	if err := yaml.Unmarshal(data, &values); err != nil {
+		t.Fatal(err)
+	}
+	pod := renderWorkloadPodSpec(t, chart, "templates/artifact-statefulset.yaml", values)
+	probe := pod.Containers[0].StartupProbe
+	if probe == nil || probe.HTTPGet == nil {
+		t.Fatal("artifact container requires an HTTP startup probe")
+	}
+	if probe.HTTPGet.Path != "/healthz" || probe.HTTPGet.Port.String() != "http" {
+		t.Fatalf("startup probe HTTP target = %#v, want /healthz on port http", probe.HTTPGet)
+	}
+	if probe.PeriodSeconds != 10 || probe.FailureThreshold != 30 {
+		t.Fatalf("startup probe period = %ds, failure threshold = %d, want 10s and 30", probe.PeriodSeconds, probe.FailureThreshold)
+	}
+}
+
 func TestConsoleUsesConfiguredGitHubAPIURL(t *testing.T) {
 	chart := Chart()
 	valuesData, err := fs.ReadFile(chart, "values.yaml")
