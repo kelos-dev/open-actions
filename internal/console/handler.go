@@ -112,6 +112,7 @@ type Handler struct {
 	loginPage                          *template.Template
 	mainPage                           *template.Template
 	projectsPage                       *template.Template
+	runnersPage                        *template.Template
 	projectPage                        *template.Template
 	dispatchPage                       *template.Template
 	runPage                            *template.Template
@@ -331,6 +332,10 @@ func New(config Config) (*Handler, error) {
 	if err != nil {
 		return nil, err
 	}
+	runnersPage, err := template.New("runners").Parse(runnersPageTemplate)
+	if err != nil {
+		return nil, err
+	}
 	projectPage, err := template.New("project").Parse(projectPageTemplate)
 	if err != nil {
 		return nil, err
@@ -359,7 +364,7 @@ func New(config Config) (*Handler, error) {
 		allowAnonymousWorkflowRuns:         config.AllowAnonymousWorkflowRuns,
 		workflowRunTTLSecondsAfterFinished: workflowRunTTLSecondsAfterFinished,
 		secureCookie:                       config.SecureCookie, logger: config.Logger,
-		loginPage: loginPage, mainPage: mainPage, projectsPage: projectsPage, projectPage: projectPage, dispatchPage: dispatchPage, runPage: runPage, logPage: logPage,
+		loginPage: loginPage, mainPage: mainPage, projectsPage: projectsPage, runnersPage: runnersPage, projectPage: projectPage, dispatchPage: dispatchPage, runPage: runPage, logPage: logPage,
 	}, nil
 }
 
@@ -444,6 +449,10 @@ func (h *Handler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	}
 	if request.URL.Path == "/durations" {
 		h.runListDurations(writer, request)
+		return
+	}
+	if request.URL.Path == "/runners" {
+		h.runners(writer, request)
 		return
 	}
 	if request.URL.Path == "/projects" {
@@ -716,6 +725,56 @@ func (h *Handler) projects(writer http.ResponseWriter, request *http.Request) {
 		data.Projects = append(data.Projects, item)
 	}
 	h.writeHTML(writer, h.projectsPage, data)
+}
+
+type runnerListItem struct {
+	Name      string
+	Namespace string
+	Project   string
+	Health    string
+	Capacity  string
+	Job       string
+}
+
+func (h *Handler) runners(writer http.ResponseWriter, request *http.Request) {
+	var runners actionsv1alpha1.RunnerList
+	if err := h.client.List(request.Context(), &runners); err != nil {
+		h.writeResolutionError(writer, request, fmt.Errorf("load Runners: %w", err))
+		return
+	}
+	sort.Slice(runners.Items, func(i, j int) bool {
+		if runners.Items[i].Namespace == runners.Items[j].Namespace {
+			return runners.Items[i].Name < runners.Items[j].Name
+		}
+		return runners.Items[i].Namespace < runners.Items[j].Namespace
+	})
+	items := make([]runnerListItem, 0, len(runners.Items))
+	for i := range runners.Items {
+		runner := &runners.Items[i]
+		item := runnerListItem{
+			Name: runner.Name, Namespace: runner.Namespace, Project: runner.Spec.ProjectRef.Name,
+			Health:   runnerConditionLabel(runner, actionsv1alpha1.RunnerConditionReady, "Ready", "Not ready"),
+			Capacity: runnerConditionLabel(runner, actionsv1alpha1.RunnerConditionBusy, "Busy", "Idle"),
+		}
+		if runner.Status.WorkflowJobRef != nil {
+			item.Job = runner.Status.WorkflowJobRef.Name
+		}
+		items = append(items, item)
+	}
+	h.writeHTML(writer, h.runnersPage, items)
+}
+
+func runnerConditionLabel(runner *actionsv1alpha1.Runner, kind, yes, no string) string {
+	condition := meta.FindStatusCondition(runner.Status.Conditions, kind)
+	if condition != nil && condition.ObservedGeneration == runner.Generation {
+		switch condition.Status {
+		case metav1.ConditionTrue:
+			return yes
+		case metav1.ConditionFalse:
+			return no
+		}
+	}
+	return "Unknown"
 }
 
 func (h *Handler) projectDetails(writer http.ResponseWriter, request *http.Request, namespace, name string) {
