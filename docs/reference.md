@@ -323,6 +323,17 @@ and [manual dispatch](https://docs.github.com/en/actions/how-tos/manage-workflow
 permission models, which require repository write permission. This authorization
 exception is tracked in [issue #175](https://github.com/kelos-dev/open-actions/issues/175).
 
+The **Runners** page (`/runners`) is available without signing in. It lists
+runners across all namespaces with their Project, health (Ready or Not ready),
+capacity (Busy or Idle), and assigned WorkflowJob. Search by runner name,
+namespace, or Project and combine the search with Project, health, and capacity
+filters. The Project dropdown lists projects referenced by runners as
+`namespace/name`.
+The filters stay applied as runners change. A missing, unknown, or
+out-of-date condition appears as **Unknown**. The list refreshes automatically
+every five seconds while the page is visible. Updates wait while a link in the
+list has focus or text in the list is selected.
+
 The Projects page lists Project configuration across all namespaces. A Project
 detail page lists workflow secret names without exposing their values, and
 workflow variable names and values. These views are available without signing

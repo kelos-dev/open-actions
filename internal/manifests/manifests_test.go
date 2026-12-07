@@ -183,7 +183,7 @@ func TestConsoleCanManageProjectValuesAcrossNamespaces(t *testing.T) {
 	}
 }
 
-func TestConsoleCanWatchWorkflowRuns(t *testing.T) {
+func TestConsoleCanWatchWorkflowRunsAndListRunners(t *testing.T) {
 	chart := Chart()
 	data, err := fs.ReadFile(chart, "templates/console-rbac.yaml")
 	if err != nil {
@@ -204,16 +204,15 @@ func TestConsoleCanWatchWorkflowRuns(t *testing.T) {
 	if err := yaml.Unmarshal(bytes.Split(output.Bytes(), []byte("---"))[0], &clusterRole); err != nil {
 		t.Fatal(err)
 	}
-	for _, rule := range clusterRole.Rules {
-		if len(rule.APIGroups) == 1 && rule.APIGroups[0] == "actions.kelos.dev" && len(rule.Resources) == 1 && rule.Resources[0] == "workflowruns" {
-			for _, verb := range rule.Verbs {
-				if verb == "watch" {
-					return
-				}
-			}
+	for resource, verb := range map[string]string{"workflowruns": "watch", "runners": "list"} {
+		allowed := slices.ContainsFunc(clusterRole.Rules, func(rule rbacv1.PolicyRule) bool {
+			return slices.Contains(rule.APIGroups, "actions.kelos.dev") && slices.Contains(rule.Resources, resource) &&
+				slices.Contains(rule.Verbs, verb) && len(rule.ResourceNames) == 0
+		})
+		if !allowed {
+			t.Errorf("Console ClusterRole does not grant %s access to %s: %#v", verb, resource, clusterRole.Rules)
 		}
 	}
-	t.Fatalf("Console ClusterRole does not grant watch access to WorkflowRuns: %#v", clusterRole.Rules)
 }
 
 func TestServiceTemplate(t *testing.T) {
