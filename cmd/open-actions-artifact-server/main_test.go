@@ -58,3 +58,29 @@ func TestRunArtifactServerRequiresIndependentLogReadKey(t *testing.T) {
 		t.Fatalf("reused signing key = %v", err)
 	}
 }
+
+func TestArtifactStorageBackendFlags(t *testing.T) {
+	dir := t.TempDir()
+	for _, key := range []string{"sign", "read"} {
+		if err := os.WriteFile(filepath.Join(dir, key), []byte(strings.Repeat(key, 10)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	args := []string{"--public-url=http://artifacts.example", "--storage-directory=" + dir, "--signing-key-file=" + filepath.Join(dir, "sign"), "--log-read-key-file=" + filepath.Join(dir, "read")}
+	for _, tc := range []struct {
+		name  string
+		flags []string
+		want  string
+	}{
+		{"filesystem with bucket", []string{"--storage-backend=filesystem", "--s3-bucket=ci-data"}, "S3 settings require"},
+		{"missing credentials", []string{"--storage-backend=s3"}, "s3-credentials-directory is required"},
+		{"missing access key file", []string{"--storage-backend=s3", "--s3-credentials-directory=" + dir}, "read S3 credential access-key"},
+		{"unknown backend", []string{"--storage-backend=other"}, "unknown storage backend"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := runArtifactServer(t.Context(), append(args, tc.flags...)); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("runArtifactServer() = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}

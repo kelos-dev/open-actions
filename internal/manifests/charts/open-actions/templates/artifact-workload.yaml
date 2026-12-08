@@ -12,7 +12,7 @@
 {{- end }}
 {{- if .Values.artifacts.enabled }}
 apiVersion: apps/v1
-kind: StatefulSet
+kind: {{ if .Values.artifacts.s3.enabled }}Deployment{{ else }}StatefulSet{{ end }}
 metadata:
   name: open-actions-artifacts
   namespace: {{ .Release.Namespace }}
@@ -20,7 +20,8 @@ metadata:
     app.kubernetes.io/name: open-actions
     app.kubernetes.io/component: artifacts
 spec:
-  replicas: 1
+  replicas: {{ if .Values.artifacts.s3.enabled }}{{ .Values.artifacts.s3.replicas }}{{ else }}1{{ end }}
+  {{- if not .Values.artifacts.s3.enabled }}
   serviceName: open-actions-artifacts-headless
   updateStrategy:
     type: RollingUpdate
@@ -28,6 +29,7 @@ spec:
   persistentVolumeClaimRetentionPolicy:
     whenDeleted: Retain
     whenScaled: Retain
+  {{- end }}
   {{- end }}
   selector:
     matchLabels:
@@ -39,6 +41,17 @@ spec:
         app.kubernetes.io/name: open-actions
         app.kubernetes.io/component: artifacts
     spec:
+      {{- if and .Values.artifacts.s3.enabled (gt (int64 .Values.artifacts.s3.replicas) 1) }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          nodeTaintsPolicy: Honor
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: open-actions
+              app.kubernetes.io/component: artifacts
+      {{- end }}
       serviceAccountName: open-actions-artifacts
       automountServiceAccountToken: false
       securityContext:
@@ -56,6 +69,14 @@ spec:
             - {{ printf "--log-retention-days=%d" (int64 .Values.artifacts.logRetentionDays) | quote }}
             - {{ printf "--max-log-bytes=%d" (int64 .Values.artifacts.maxLogBytes) | quote }}
             - {{ printf "--max-log-chunks=%d" (int64 .Values.artifacts.maxLogChunks) | quote }}
+            {{- if .Values.artifacts.s3.enabled }}
+            - --storage-backend=s3
+            - {{ printf "--s3-endpoint=%s" .Values.artifacts.s3.endpoint | quote }}
+            - {{ printf "--s3-region=%s" .Values.artifacts.s3.region | quote }}
+            - {{ printf "--s3-bucket=%s" .Values.artifacts.s3.bucket | quote }}
+            - {{ printf "--s3-prefix=%s" .Values.artifacts.s3.prefix | quote }}
+            - --s3-credentials-directory=/var/run/secrets/open-actions-s3
+            {{- end }}
             - --storage-directory=/var/lib/open-actions/artifacts
             - {{ printf "--cache-enabled=%t" .Values.artifacts.cache.enabled | quote }}
             - {{ printf "--cache-max-entry-bytes=%d" (int64 .Values.artifacts.cache.maxEntryBytes) | quote }}
@@ -73,6 +94,11 @@ spec:
             - name: http
               containerPort: 8080
           volumeMounts:
+            {{- if .Values.artifacts.s3.enabled }}
+            - name: s3-credentials
+              mountPath: /var/run/secrets/open-actions-s3
+              readOnly: true
+            {{- end }}
             - name: artifact-storage
               mountPath: /var/lib/open-actions/artifacts
             - name: log-read-auth
@@ -107,7 +133,19 @@ spec:
               drop: [ALL]
             readOnlyRootFilesystem: true
       volumes:
-        {{- if .Values.artifacts.persistence.existingClaim }}
+        {{- if .Values.artifacts.s3.enabled }}
+        - name: s3-credentials
+          secret:
+            secretName: {{ .Values.artifacts.s3.credentialsSecretName }}
+            defaultMode: 0440
+            items:
+              - key: access-key
+                path: access-key
+              - key: secret-key
+                path: secret-key
+        - name: artifact-storage
+          emptyDir: {}
+        {{- else if .Values.artifacts.persistence.existingClaim }}
         - name: artifact-storage
           persistentVolumeClaim:
             claimName: {{ .Values.artifacts.persistence.existingClaim }}
@@ -130,7 +168,7 @@ spec:
               - key: {{ .Values.artifacts.signingKeyKey }}
                 path: signing-key
       terminationGracePeriodSeconds: 10
-  {{- if and .Values.artifacts.persistence.enabled (not .Values.artifacts.persistence.existingClaim) }}
+  {{- if and (not .Values.artifacts.s3.enabled) .Values.artifacts.persistence.enabled (not .Values.artifacts.persistence.existingClaim) }}
   volumeClaimTemplates:
     - metadata:
         name: artifact-storage

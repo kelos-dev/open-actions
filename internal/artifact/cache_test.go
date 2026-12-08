@@ -2,7 +2,6 @@ package artifact
 
 import (
 	"encoding/json"
-	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -59,9 +58,20 @@ func postCache(t *testing.T, server, method, token string, input any) *http.Resp
 }
 
 func TestCacheProtocolAcrossRunsAndBlobOperations(t *testing.T) {
-	for _, blocks := range []bool{false, true} {
-		t.Run(fmt.Sprintf("blocks=%t", blocks), func(t *testing.T) {
-			server, codec, _ := cacheTestServer(t)
+	for _, tc := range []struct {
+		name       string
+		blocks, s3 bool
+	}{
+		{"single", false, false}, {"blocks", true, false}, {"s3-blocks", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var server *httptest.Server
+			var codec *TokenCodec
+			if tc.s3 {
+				server, codec, _ = s3ProtocolServer(t)
+			} else {
+				server, codec, _ = cacheTestServer(t)
+			}
 			writer := cacheToken(t, codec, "project", "first-job", "refs/heads/main", "write")
 			reader := cacheToken(t, codec, "project", "next-job", "refs/heads/feature", "read")
 			input := map[string]any{"key": "npm-lock", "version": "version"}
@@ -97,7 +107,7 @@ func TestCacheProtocolAcrossRunsAndBlobOperations(t *testing.T) {
 			if pending["ok"] != false {
 				t.Fatal(pending)
 			}
-			if blocks {
+			if tc.blocks {
 				parsed, err := url.Parse(upload)
 				if err != nil {
 					t.Fatal(err)

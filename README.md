@@ -70,6 +70,11 @@ kubectl rollout status deployment/open-actions-console \
 The Helm release is named `open-actions`; the control-plane namespace is
 `open-actions-system`.
 
+The controller, Console, and artifact service each default to one replica.
+To enable HA, set `controller.replicas` and `console.replicas` to two or more.
+For artifact, cache, and archived log failover, configure an S3-compatible bucket
+and set `artifacts.s3.replicas` to two or more. See [artifact storage configuration](docs/reference.md#artifact-storage).
+
 ### 2. Expose the webhook endpoint
 
 Route your public HTTPS URL to the `open-actions-webhook` Service on port 80 in
@@ -275,7 +280,7 @@ resource name. An exact resource-name match takes precedence over a job ID.
 For archived jobs, the CLI uses the run's Console URL; override it with
 `--console-url` when using a different address or a local port-forward. If no
 Console URL is configured, the CLI warns and reads retained Pod logs. Logs are
-archived on the artifact service volume independently of kubelet rotation.
+archived by the artifact service independently of kubelet rotation.
 See [runner log retention](docs/reference.md#runner-log-retention) for limits,
 failure behavior, and upgrade instructions.
 Completed native Jobs and runner Pods are retained with their WorkflowRun.

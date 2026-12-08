@@ -85,6 +85,11 @@ verify:
 	$(HELM) template open-actions $(CHART_DIR) --namespace open-actions-system --set console.enabled=false >/dev/null
 	$(HELM) template open-actions $(CHART_DIR) --namespace open-actions-system --set artifacts.signingKeySecretName=open-actions-artifact-auth --set artifacts.logReadKeySecretName=open-actions-log-read-auth >/dev/null
 	$(HELM) template open-actions $(CHART_DIR) --namespace open-actions-system --set artifacts.persistence.existingClaim=open-actions-artifacts >/dev/null
+	$(HELM) template open-actions $(CHART_DIR) --namespace open-actions-system --set artifacts.s3.enabled=true --set artifacts.s3.endpoint=https://objects.example --set artifacts.s3.bucket=ci-artifacts --set artifacts.s3.credentialsSecretName=s3-access >/dev/null
+	@if $(HELM) template open-actions $(CHART_DIR) --set artifacts.s3.enabled=true >/dev/null 2>&1; then \
+		echo "Helm accepted S3 storage without endpoint, bucket and credentials" >&2; \
+		exit 1; \
+	fi
 	$(HELM) template open-actions $(CHART_DIR) --namespace open-actions-system --set artifacts.persistence.enabled=false >/dev/null
 	$(HELM) template open-actions $(CHART_DIR) --namespace open-actions-system --set artifacts.cache.enabled=false >/dev/null
 	@if $(HELM) template open-actions $(CHART_DIR) --namespace open-actions-system --set artifacts.cache.maxRepositoryBytes=1 >/dev/null 2>&1; then \

@@ -49,6 +49,14 @@ func DefaultLimits() Limits {
 	}
 }
 
+func (limits Limits) validate() error {
+	if limits.MaxFileBytes < 1 || limits.MaxArtifactBytes < limits.MaxFileBytes || limits.MaxRunBytes < limits.MaxArtifactBytes ||
+		limits.MaxArtifactsPerJob < 1 || limits.DefaultRetention <= 0 || limits.MaxRetention < limits.DefaultRetention || limits.IncompleteUploadRetention <= 0 {
+		return errors.New("artifact storage limits are invalid")
+	}
+	return nil
+}
+
 type Artifact struct {
 	ID           int64     `json:"id"`
 	Scope        Scope     `json:"scope"`
@@ -88,9 +96,8 @@ func NewStore(root string, limits Limits) (*Store, error) {
 	if root == "" {
 		return nil, errors.New("artifact storage directory must be specified")
 	}
-	if limits.MaxFileBytes < 1 || limits.MaxArtifactBytes < limits.MaxFileBytes || limits.MaxRunBytes < limits.MaxArtifactBytes ||
-		limits.MaxArtifactsPerJob < 1 || limits.DefaultRetention <= 0 || limits.MaxRetention < limits.DefaultRetention || limits.IncompleteUploadRetention <= 0 {
-		return nil, errors.New("artifact storage limits are invalid")
+	if err := limits.validate(); err != nil {
+		return nil, err
 	}
 	if err := os.MkdirAll(filepath.Join(root, "scopes"), 0o700); err != nil {
 		return nil, fmt.Errorf("create artifact storage directory: %w", err)
@@ -144,7 +151,7 @@ func (s *Store) Create(scope Scope, jobBackendID, name, mimeType string, version
 	if expiresAt.After(maximumExpiration) {
 		expiresAt = maximumExpiration
 	}
-	id, err := s.newArtifactID(scope, records)
+	id, err := newArtifactID(records)
 	if err != nil {
 		return Artifact{}, err
 	}
@@ -514,7 +521,7 @@ func (s *Store) Delete(scope Scope, jobBackendID, name string) (Artifact, error)
 	return Artifact{}, fmt.Errorf("%w: artifact %q", ErrArtifactNotFound, name)
 }
 
-func (s *Store) OpenBlob(record Artifact) (*os.File, error) {
+func (s *Store) OpenBlob(record Artifact) (io.ReadSeekCloser, error) {
 	if record.State != artifactStateFinalized {
 		return nil, ErrArtifactNotFound
 	}
@@ -703,14 +710,17 @@ func (s *Store) scopeHasActiveCommitLocked(scopeDirectory string) bool {
 }
 
 func (s *Store) expired(record Artifact) bool {
-	now := s.now()
+	return artifactExpired(record, s.now(), s.limits)
+}
+
+func artifactExpired(record Artifact, now time.Time, limits Limits) bool {
 	if record.State == artifactStateFinalized {
 		return !record.ExpiresAt.After(now)
 	}
-	return !record.CreatedAt.Add(s.limits.IncompleteUploadRetention).After(now)
+	return !record.CreatedAt.Add(limits.IncompleteUploadRetention).After(now)
 }
 
-func (s *Store) newArtifactID(scope Scope, records []Artifact) (int64, error) {
+func newArtifactID(records []Artifact) (int64, error) {
 	existing := make(map[int64]struct{}, len(records))
 	for _, record := range records {
 		existing[record.ID] = struct{}{}
@@ -934,7 +944,16 @@ func validateArtifactName(name string) error {
 }
 
 func validateBlob(path, mimeType string, limits Limits) error {
-	info, err := os.Stat(path)
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	return validateFile(file, mimeType, limits)
+}
+
+func validateFile(file *os.File, mimeType string, limits Limits) error {
+	info, err := file.Stat()
 	if err != nil {
 		return err
 	}
@@ -947,11 +966,10 @@ func validateBlob(path, mimeType string, limits Limits) error {
 		}
 		return nil
 	}
-	reader, err := zip.OpenReader(path)
+	reader, err := zip.NewReader(file, info.Size())
 	if err != nil {
 		return fmt.Errorf("%w: artifact is not a valid zip archive", ErrInvalidArtifact)
 	}
-	defer reader.Close()
 	seen := map[string]bool{}
 	total := int64(0)
 	for _, file := range reader.File {

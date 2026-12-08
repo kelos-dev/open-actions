@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"slices"
 	"strconv"
@@ -12,8 +13,10 @@ import (
 	"text/template"
 
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
 	"sigs.k8s.io/yaml"
 )
 
@@ -30,7 +33,7 @@ func TestWorkloadTemplatesUseConfiguredResources(t *testing.T) {
 		path      string
 	}{
 		{name: "controller", component: "controller", path: "templates/deployment.yaml"},
-		{name: "artifacts", component: "artifacts", path: "templates/artifact-statefulset.yaml"},
+		{name: "artifacts", component: "artifacts", path: "templates/artifact-workload.yaml"},
 		{name: "console", component: "console", path: "templates/console-deployment.yaml"},
 	}
 	for _, test := range tests {
@@ -58,6 +61,116 @@ func TestWorkloadTemplatesUseConfiguredResources(t *testing.T) {
 	}
 }
 
+func TestControlPlaneReplicaConfiguration(t *testing.T) {
+	chart := Chart()
+	data, err := fs.ReadFile(chart, "values.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var values map[string]any
+	if err := yaml.Unmarshal(data, &values); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		component, template string
+	}{
+		{"controller", "deployment"}, {"console", "console-deployment"}, {"artifacts", "artifact-workload"},
+	} {
+		t.Run(test.component, func(t *testing.T) {
+			path := "templates/" + test.template + ".yaml"
+			workload := renderWorkload(t, chart, path, values)
+			if workload.Replicas != 1 || len(workload.Template.Spec.TopologySpreadConstraints) != 0 {
+				t.Fatalf("expected one replica without a spread constraint, got %#v", workload)
+			}
+			config := values[test.component].(map[string]any)
+			if test.component == "artifacts" {
+				config = config["s3"].(map[string]any)
+				config["enabled"] = true
+				config["credentialsSecretName"] = "s3-access"
+				if got := renderWorkload(t, chart, path, values); got.Replicas != 1 || len(got.Template.Spec.TopologySpreadConstraints) != 0 {
+					t.Fatalf("expected one S3 replica without a spread constraint, got %#v", got)
+				}
+			}
+			config["replicas"] = 3
+			workload = renderWorkload(t, chart, path, values)
+			pod := workload.Template.Spec
+			if workload.Replicas != 3 || len(pod.TopologySpreadConstraints) != 1 {
+				t.Fatalf("replicas = %d, spread = %#v", workload.Replicas, pod.TopologySpreadConstraints)
+			}
+			spread := pod.TopologySpreadConstraints[0]
+			if spread.TopologyKey != "kubernetes.io/hostname" || spread.MaxSkew != 1 || spread.WhenUnsatisfiable != corev1.DoNotSchedule || spread.LabelSelector.MatchLabels["app.kubernetes.io/component"] != test.component {
+				t.Fatalf("spread = %#v", spread)
+			}
+			if test.component == "artifacts" {
+				container := pod.Containers[0]
+				if !slices.Contains(container.Args, "--storage-backend=s3") ||
+					pod.Volumes[0].Secret.SecretName != "s3-access" || pod.Volumes[1].EmptyDir == nil {
+					t.Fatalf("S3 replicas require mounted credentials and ephemeral scratch space")
+				}
+			}
+		})
+	}
+}
+
+func TestControlPlaneDisruptionBudgets(t *testing.T) {
+	chart := Chart()
+	data, err := fs.ReadFile(chart, "values.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name                                 string
+		controller, console, artifacts       int
+		consoleEnabled, artifactsEnabled, s3 bool
+		want                                 []string
+	}{
+		{"single replicas", 1, 1, 1, true, true, true, nil},
+		{"controller", 2, 1, 3, true, true, false, []string{"controller"}},
+		{"replicated", 2, 2, 3, true, true, true, []string{"artifacts", "console", "controller"}},
+		{"disabled", 1, 2, 3, false, false, true, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var values map[string]any
+			if err := yaml.Unmarshal(data, &values); err != nil {
+				t.Fatal(err)
+			}
+			values["controller"].(map[string]any)["replicas"] = tc.controller
+			console := values["console"].(map[string]any)
+			console["enabled"], console["replicas"] = tc.consoleEnabled, tc.console
+			artifacts := values["artifacts"].(map[string]any)
+			artifacts["enabled"] = tc.artifactsEnabled
+			s3 := artifacts["s3"].(map[string]any)
+			s3["enabled"], s3["replicas"] = tc.s3, tc.artifacts
+			output := renderChartTemplate(t, chart, "templates/disruption-budgets.yaml", values)
+			decoder := k8syaml.NewYAMLOrJSONDecoder(bytes.NewReader(output), 4096)
+			var got []string
+			for {
+				var pdb *policyv1.PodDisruptionBudget
+				if err := decoder.Decode(&pdb); err == io.EOF {
+					break
+				} else if err != nil {
+					t.Fatal(err)
+				}
+				if pdb == nil {
+					continue
+				}
+				if pdb.Kind != "PodDisruptionBudget" || pdb.Spec.Selector == nil || pdb.Spec.MaxUnavailable == nil || pdb.Spec.MaxUnavailable.IntValue() != 1 {
+					t.Fatalf("unexpected budget: %#v", pdb)
+				}
+				component := pdb.Spec.Selector.MatchLabels["app.kubernetes.io/component"]
+				if pdb.Name != "open-actions-"+component {
+					t.Fatalf("budget %q selects component %q", pdb.Name, component)
+				}
+				got = append(got, component)
+			}
+			slices.Sort(got)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("budgets = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestArtifactStartupProbe(t *testing.T) {
 	chart := Chart()
 	data, err := fs.ReadFile(chart, "values.yaml")
@@ -68,7 +181,7 @@ func TestArtifactStartupProbe(t *testing.T) {
 	if err := yaml.Unmarshal(data, &values); err != nil {
 		t.Fatal(err)
 	}
-	pod := renderWorkloadPodSpec(t, chart, "templates/artifact-statefulset.yaml", values)
+	pod := renderWorkloadPodSpec(t, chart, "templates/artifact-workload.yaml", values)
 	probe := pod.Containers[0].StartupProbe
 	if probe == nil || probe.HTTPGet == nil {
 		t.Fatal("artifact container requires an HTTP startup probe")
@@ -335,13 +448,40 @@ func renderService(t *testing.T, chart fs.FS, path string, values map[string]any
 	return service
 }
 
+type workloadSpec struct {
+	Replicas int32                  `json:"replicas"`
+	Template corev1.PodTemplateSpec `json:"template"`
+}
+
 func renderWorkloadPodSpec(t *testing.T, chart fs.FS, path string, values map[string]any) corev1.PodSpec {
+	t.Helper()
+	return renderWorkload(t, chart, path, values).Template.Spec
+}
+
+func renderWorkload(t *testing.T, chart fs.FS, path string, values map[string]any) workloadSpec {
+	t.Helper()
+	output := renderChartTemplate(t, chart, path, values)
+	var workload struct {
+		Spec workloadSpec `json:"spec"`
+	}
+	if err := yaml.Unmarshal(output, &workload); err != nil {
+		t.Fatalf("parse rendered workload: %v\n%s", err, output)
+	}
+	return workload.Spec
+}
+
+func renderChartTemplate(t *testing.T, chart fs.FS, path string, values map[string]any) []byte {
 	t.Helper()
 	data, err := fs.ReadFile(chart, path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	functions := template.FuncMap{
+		"dict": func(key string, value any) map[string]any { return map[string]any{key: value} },
+		"set": func(values map[string]any, key string, value any) map[string]any {
+			values[key] = value
+			return values
+		},
 		"default": func(fallback, value any) any {
 			if value == nil || value == "" {
 				return fallback
@@ -372,28 +512,18 @@ func renderWorkloadPodSpec(t *testing.T, chart fs.FS, path string, values map[st
 			return strings.TrimSuffix(string(data), "\n"), err
 		},
 	}
-	tmpl, err := template.New("workload").Option("missingkey=error").Funcs(functions).Parse(string(data))
+	tmpl, err := template.New(path).Option("missingkey=error").Funcs(functions).Parse(string(data))
 	if err != nil {
-		t.Fatalf("parse workload template: %v", err)
+		t.Fatalf("parse %s: %v", path, err)
 	}
 	var output bytes.Buffer
 	if err := tmpl.Execute(&output, map[string]any{
 		"Release": map[string]any{"Namespace": "open-actions-system"},
 		"Values":  values,
 	}); err != nil {
-		t.Fatalf("render workload template: %v", err)
+		t.Fatalf("render %s: %v", path, err)
 	}
-	var workload struct {
-		Spec struct {
-			Template struct {
-				Spec corev1.PodSpec `json:"spec"`
-			} `json:"template"`
-		} `json:"spec"`
-	}
-	if err := yaml.Unmarshal(output.Bytes(), &workload); err != nil {
-		t.Fatalf("parse rendered workload: %v\n%s", err, output.String())
-	}
-	return workload.Spec.Template.Spec
+	return output.Bytes()
 }
 
 func assertQuantityEqual(t *testing.T, got resource.Quantity, want string) {
@@ -421,13 +551,13 @@ func TestCacheWorkloadConfiguration(t *testing.T) {
 		cacheValues["maxRepositoryBytes"] = 2048
 		cacheValues["maxTotalBytes"] = 4096
 		cacheValues["retentionDays"] = 3
-		for _, path := range []string{"templates/deployment.yaml", "templates/artifact-statefulset.yaml"} {
+		for _, path := range []string{"templates/deployment.yaml", "templates/artifact-workload.yaml"} {
 			pod := renderWorkloadPodSpec(t, chart, path, values)
 			args := pod.Containers[0].Args
 			if !slices.Contains(args, fmt.Sprintf("--cache-enabled=%t", enabled)) {
 				t.Fatalf("%s cache flag missing: %#v", path, args)
 			}
-			if path == "templates/artifact-statefulset.yaml" {
+			if path == "templates/artifact-workload.yaml" {
 				for _, want := range []string{"--cache-max-entry-bytes=1024", "--cache-max-repository-bytes=2048", "--cache-max-total-bytes=4096", "--cache-retention-days=3"} {
 					if !slices.Contains(args, want) {
 						t.Fatalf("%s missing from %#v", want, args)
@@ -456,7 +586,7 @@ func TestArchivedLogConfiguration(t *testing.T) {
 	artifacts["logReadKeySecretName"] = "read-key"
 	artifacts["signingKeyKey"] = "artifact-signing-key"
 	artifacts["logReadKeyKey"] = "key"
-	server := renderWorkloadPodSpec(t, chart, "templates/artifact-statefulset.yaml", values)
+	server := renderWorkloadPodSpec(t, chart, "templates/artifact-workload.yaml", values)
 	for _, want := range []string{"--log-retention-days=14", "--max-log-bytes=4096", "--max-log-chunks=100"} {
 		if !slices.Contains(server.Containers[0].Args, want) {
 			t.Fatalf("artifact arguments = %#v", server.Containers[0].Args)
