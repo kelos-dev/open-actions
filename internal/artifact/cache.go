@@ -50,7 +50,7 @@ func (s *Server) cacheRPC(w http.ResponseWriter, r *http.Request) {
 			writeTwirpError(w, http.StatusForbidden, "permission_denied", "cache write denied: job has no cache write access")
 			return
 		}
-		entry, err := s.cacheStore.Create(tenant, claims.Cache.WriteRef, claims.WorkflowJobBackendID, input.Key, input.Version)
+		entry, err := s.stores(r.Context()).cache.Create(tenant, claims.Cache.WriteRef, claims.WorkflowJobBackendID, input.Key, input.Version)
 		if errors.Is(err, cache.ErrExists) {
 			writeJSON(w, http.StatusOK, map[string]any{"ok": false, "message": "cache entry already exists"})
 			return
@@ -89,7 +89,7 @@ func (s *Server) cacheRPC(w http.ResponseWriter, r *http.Request) {
 			s.cacheError(w, cache.ErrInvalid)
 			return
 		}
-		entry, err := s.cacheStore.Finalize(tenant, claims.Cache.WriteRef, claims.WorkflowJobBackendID, input.Key, input.Version, size)
+		entry, err := s.stores(r.Context()).cache.Finalize(tenant, claims.Cache.WriteRef, claims.WorkflowJobBackendID, input.Key, input.Version, size)
 		if err != nil {
 			s.cacheError(w, err)
 			return
@@ -100,7 +100,7 @@ func (s *Server) cacheRPC(w http.ResponseWriter, r *http.Request) {
 			writeTwirpError(w, http.StatusForbidden, "permission_denied", "cache read denied: job has no cache read access")
 			return
 		}
-		entry, err := s.cacheStore.Lookup(tenant, claims.Cache.ReadRefs, input.Key, input.Version, input.RestoreKeys)
+		entry, err := s.stores(r.Context()).cache.Lookup(tenant, claims.Cache.ReadRefs, input.Key, input.Version, input.RestoreKeys)
 		if errors.Is(err, cache.ErrNotFound) {
 			writeJSON(w, http.StatusOK, map[string]any{"ok": false})
 			return
@@ -167,7 +167,7 @@ func (s *Server) cacheBlob(w http.ResponseWriter, r *http.Request) {
 			writeBlobError(w, http.StatusBadRequest, "InvalidQueryParameterValue", "cache operation is not supported")
 			return
 		}
-		file, entry, err := s.cacheStore.Open(claims.Tenant, claims.ID)
+		file, entry, err := s.stores(r.Context()).cache.Open(claims.Tenant, claims.ID)
 		if err != nil {
 			s.cacheBlobError(w, err)
 			return
@@ -192,7 +192,7 @@ func (s *Server) cacheBlob(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		err = s.cacheStore.Stage(claims.Tenant, claims.ID, block, r.ContentLength, r.Body)
+		err = s.stores(r.Context()).cache.Stage(claims.Tenant, claims.ID, block, r.ContentLength, r.Body)
 	case "blocklist":
 		var list struct {
 			Blocks []string `xml:"Latest"`
@@ -202,7 +202,7 @@ func (s *Server) cacheBlob(w http.ResponseWriter, r *http.Request) {
 			if trailing := decoder.Decode(&struct{}{}); trailing != io.EOF {
 				err = cache.ErrInvalid
 			} else {
-				err = s.cacheStore.Commit(claims.Tenant, claims.ID, list.Blocks)
+				err = s.stores(r.Context()).cache.Commit(claims.Tenant, claims.ID, list.Blocks)
 			}
 		} else {
 			err = cache.ErrInvalid

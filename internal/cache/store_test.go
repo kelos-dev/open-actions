@@ -662,3 +662,16 @@ func TestCacheRestartRecoversInterruptedEviction(t *testing.T) {
 		t.Fatalf("retained cache contents = %q, error = %v", body, err)
 	}
 }
+
+func TestOverlappingCacheAccessUsesRecordedTimestamp(t *testing.T) {
+	now := time.Now().UTC()
+	entry := objectEntry{Entry: Entry{ID: 1, AccessedAt: now}}
+	c := catalog{Records: map[string]objectEntry{"1": entry}}
+	if touch(&c, &entry, now.Add(-time.Second)) || !entry.AccessedAt.Equal(now) {
+		t.Fatal("overlapping access rewrote the recorded time")
+	}
+	entry.AccessedAt = now.Add(-time.Minute)
+	if !touch(&c, &entry, now) || c.Records["1"].AccessedAt.Before(now) {
+		t.Fatal("a subsequent access did not advance the recorded time")
+	}
+}

@@ -26,8 +26,9 @@
     "controller": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["image", "githubAPIURL", "githubServerURL", "actionCloneBaseURL", "maxJobTimeout", "workers", "workflowRunTTLSecondsAfterFinished", "resources"],
+      "required": ["replicas", "image", "githubAPIURL", "githubServerURL", "actionCloneBaseURL", "maxJobTimeout", "workers", "workflowRunTTLSecondsAfterFinished", "resources"],
       "properties": {
+        "replicas": {"type": "integer", "minimum": 1, "maximum": 100},
         "image": {
           "type": "object",
           "additionalProperties": false,
@@ -53,9 +54,31 @@
     "artifacts": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["enabled", "image", "signingKeySecretName", "signingKeyKey", "logReadKeySecretName", "logReadKeyKey", "defaultRetentionDays", "maxRetentionDays", "maxFileBytes", "maxArtifactBytes", "maxRunBytes", "cache", "resources", "persistence"],
+      "required": ["enabled", "s3", "image", "signingKeySecretName", "signingKeyKey", "logReadKeySecretName", "logReadKeyKey", "defaultRetentionDays", "maxRetentionDays", "maxFileBytes", "maxArtifactBytes", "maxRunBytes", "cache", "resources", "persistence"],
       "properties": {
         "enabled": {"type": "boolean"},
+        "s3": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "replicas", "endpoint", "region", "bucket", "prefix", "credentialsSecretName"],
+          "allOf": [{
+            "if": {"properties": {"enabled": {"const": true}}},
+            "then": {"properties": {
+              "endpoint": {"pattern": "^https?://[^/?#@]+/?$"},
+              "bucket": {"minLength": 3},
+              "credentialsSecretName": {"minLength": 1}
+            }}
+          }],
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "replicas": {"type": "integer", "minimum": 1, "maximum": 100},
+            "endpoint": {"type": "string"},
+            "region": {"type": "string", "minLength": 1},
+            "bucket": {"type": "string"},
+            "prefix": {"type": "string", "pattern": "^[^/](.*[^/])?$"},
+            "credentialsSecretName": {"type": "string", "maxLength": 253, "pattern": "^$|^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?([.][a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$"}
+          }
+        },
         "image": {
           "type": "object",
           "additionalProperties": false,

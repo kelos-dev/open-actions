@@ -24,37 +24,53 @@ import (
 const artifactServicePath = "/twirp/github.actions.results.api.v1.ArtifactService/"
 
 type ServerConfig struct {
-	Address    string
-	PublicURL  string
-	Store      *Store
-	CacheStore *cache.Store
-	Logs       *joblog.Store
-	LogReads   *joblog.ReadTokenCodec
-	Tokens     *TokenCodec
-	Logger     *slog.Logger
-	Now        func() time.Time
+	ObjectStorage *ObjectStorage
+	Address       string
+	PublicURL     string
+	Store         *Store
+	CacheStore    *cache.Store
+	Logs          *joblog.Store
+	LogReads      *joblog.ReadTokenCodec
+	Tokens        *TokenCodec
+	Logger        *slog.Logger
+	Now           func() time.Time
 }
 
 type Server struct {
-	address    string
-	publicURL  string
-	store      *Store
-	cacheStore *cache.Store
-	logs       *joblog.Store
-	logReads   *joblog.ReadTokenCodec
-	tokens     *TokenCodec
-	logger     *slog.Logger
-	now        func() time.Time
-	ready      atomic.Bool
-	handler    http.Handler
+	address   string
+	publicURL string
+	local     storage
+	objects   *ObjectStorage
+	logReads  *joblog.ReadTokenCodec
+	tokens    *TokenCodec
+	logger    *slog.Logger
+	now       func() time.Time
+	ready     atomic.Bool
+	handler   http.Handler
 }
 
 func NewServer(config ServerConfig) (*Server, error) {
-	if config.Logs != nil && config.LogReads == nil {
+	if (config.Logs != nil || config.ObjectStorage != nil) && config.LogReads == nil {
 		return nil, errors.New("log read signing key is required with log storage")
 	}
-	if config.Address == "" || config.PublicURL == "" || config.Store == nil || config.Tokens == nil || config.Logger == nil {
+	if config.Address == "" || config.PublicURL == "" || (config.Store == nil && config.ObjectStorage == nil) || config.Tokens == nil || config.Logger == nil {
 		return nil, errors.New("artifact server configuration is incomplete")
+	}
+	if o := config.ObjectStorage; o != nil {
+		if config.Store != nil || config.CacheStore != nil || config.Logs != nil {
+			return nil, errors.New("select one artifact storage backend")
+		}
+		if o.Bucket == nil || o.Scratch == "" || o.LogRetention <= 0 || o.MaxLogChunks <= 0 || o.MaxLogBytes <= 0 {
+			return nil, errors.New("S3 storage configuration is incomplete")
+		}
+		if err := o.Limits.validate(); err != nil {
+			return nil, err
+		}
+		if o.CacheEnabled {
+			if err := o.CacheLimits.Validate(); err != nil {
+				return nil, err
+			}
+		}
 	}
 	parsed, err := url.Parse(config.PublicURL)
 	if err != nil || parsed.Scheme != "http" && parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.Path != "" && parsed.Path != "/" {
@@ -64,7 +80,14 @@ func NewServer(config ServerConfig) (*Server, error) {
 	if now == nil {
 		now = time.Now
 	}
-	server := &Server{address: config.Address, publicURL: strings.TrimSuffix(parsed.String(), "/"), store: config.Store, cacheStore: config.CacheStore, logs: config.Logs, logReads: config.LogReads, tokens: config.Tokens, logger: config.Logger, now: now}
+	server := &Server{address: config.Address, publicURL: strings.TrimSuffix(parsed.String(), "/"), objects: config.ObjectStorage, logReads: config.LogReads, tokens: config.Tokens, logger: config.Logger, now: now}
+	server.local.artifacts = config.Store
+	if config.CacheStore != nil {
+		server.local.cache = config.CacheStore
+	}
+	if config.Logs != nil {
+		server.local.logs = config.Logs
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc(joblog.Path, server.jobLogs)
 	mux.HandleFunc("/healthz", server.health)
@@ -75,7 +98,7 @@ func NewServer(config ServerConfig) (*Server, error) {
 	mux.HandleFunc(artifactServicePath+"GetSignedArtifactURL", server.getSignedArtifactURL)
 	mux.HandleFunc(artifactServicePath+"DeleteArtifact", server.deleteArtifact)
 	mux.HandleFunc("/artifacts/blobs/", server.blob)
-	if config.CacheStore != nil {
+	if config.CacheStore != nil || config.ObjectStorage != nil && config.ObjectStorage.CacheEnabled {
 		mux.HandleFunc(cacheServicePath, server.cacheRPC)
 		mux.HandleFunc(cacheRESTPath, server.cacheREST)
 		mux.HandleFunc("/cache/blobs/", server.cacheBlob)
@@ -89,17 +112,9 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) Start(ctx context.Context) error {
-	if err := s.store.Cleanup(); err != nil {
-		return fmt.Errorf("clean artifact storage: %w", err)
-	}
-	if s.cacheStore != nil {
-		if err := s.cacheStore.Cleanup(); err != nil {
-			return fmt.Errorf("clean cache storage: %w", err)
-		}
-	}
-	if s.logs != nil {
-		if err := s.logs.Cleanup(); err != nil {
-			return fmt.Errorf("clean job log storage: %w", err)
+	if s.objects == nil {
+		if err := s.local.cleanup(); err != nil {
+			return err
 		}
 	}
 	listener, err := net.Listen("tcp", s.address)
@@ -127,26 +142,24 @@ func (s *Server) Start(ctx context.Context) error {
 }
 
 func (s *Server) cleanup(ctx context.Context) {
+	stores := s.stores(ctx)
 	ticker := time.NewTicker(time.Hour)
 	defer ticker.Stop()
+	clean := func() {
+		if err := stores.cleanup(); err != nil && ctx.Err() == nil {
+			s.logger.Error("artifact service cleanup failed", "error", err)
+		}
+	}
+	// Expiration is checked on access, so a remote scan can run after readiness.
+	if s.objects != nil {
+		clean()
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if s.cacheStore != nil {
-				if err := s.cacheStore.Cleanup(); err != nil {
-					s.logger.Error("cache cleanup failed", "error", err)
-				}
-			}
-			if s.logs != nil {
-				if err := s.logs.Cleanup(); err != nil {
-					s.logger.Error("job log cleanup failed", "error", err)
-				}
-			}
-			if err := s.store.Cleanup(); err != nil {
-				s.logger.Error("artifact cleanup failed", "error", err)
-			}
+			clean()
 		}
 	}
 }
@@ -209,7 +222,7 @@ func (s *Server) createArtifact(writer http.ResponseWriter, request *http.Reques
 	if input.MIMEType != nil && *input.MIMEType != "" {
 		mimeType = *input.MIMEType
 	}
-	record, err := s.store.Create(claims.Scope, claims.WorkflowJobBackendID, input.Name, mimeType, input.Version, input.ExpiresAt)
+	record, err := s.stores(request.Context()).artifacts.Create(claims.Scope, claims.WorkflowJobBackendID, input.Name, mimeType, input.Version, input.ExpiresAt)
 	if err != nil {
 		s.logStoreError("create", err)
 		writeServiceError(writer, err)
@@ -241,7 +254,7 @@ func (s *Server) finalizeArtifact(writer http.ResponseWriter, request *http.Requ
 		writeTwirpError(writer, http.StatusBadRequest, "invalid_argument", "artifact size or hash is invalid")
 		return
 	}
-	record, err := s.store.Finalize(claims.Scope, claims.WorkflowJobBackendID, input.Name, size, *input.Hash)
+	record, err := s.stores(request.Context()).artifacts.Finalize(claims.Scope, claims.WorkflowJobBackendID, input.Name, size, *input.Hash)
 	if err != nil {
 		s.logStoreError("finalize", err)
 		writeServiceError(writer, err)
@@ -275,7 +288,7 @@ func (s *Server) listArtifacts(writer http.ResponseWriter, request *http.Request
 			return
 		}
 	}
-	records, err := s.store.List(claims.Scope, name, id)
+	records, err := s.stores(request.Context()).artifacts.List(claims.Scope, name, id)
 	if err != nil {
 		s.logStoreError("list", err)
 		writeServiceError(writer, err)
@@ -301,7 +314,7 @@ func (s *Server) getSignedArtifactURL(writer http.ResponseWriter, request *http.
 		writeTwirpError(writer, http.StatusForbidden, "permission_denied", "artifact belongs to another workflow run")
 		return
 	}
-	record, err := s.findArtifact(claims.Scope, input.WorkflowJobRunBackendID, input.Name)
+	record, err := s.findArtifact(request.Context(), claims.Scope, input.WorkflowJobRunBackendID, input.Name)
 	if err != nil {
 		s.logStoreError("get_signed_url", err)
 		writeServiceError(writer, err)
@@ -329,7 +342,7 @@ func (s *Server) deleteArtifact(writer http.ResponseWriter, request *http.Reques
 		writeTwirpError(writer, http.StatusForbidden, "permission_denied", "artifact belongs to another workflow run")
 		return
 	}
-	record, err := s.store.Delete(claims.Scope, input.WorkflowJobRunBackendID, input.Name)
+	record, err := s.stores(request.Context()).artifacts.Delete(claims.Scope, input.WorkflowJobRunBackendID, input.Name)
 	if err != nil {
 		s.logStoreError("delete", err)
 		writeServiceError(writer, err)
@@ -368,7 +381,7 @@ func (s *Server) blob(writer http.ResponseWriter, request *http.Request) {
 		writeBlobError(writer, http.StatusUnauthorized, "AuthenticationFailed", "artifact credential is invalid")
 		return
 	}
-	record, err := s.store.Get(scope, artifactID)
+	record, err := s.stores(request.Context()).artifacts.Get(scope, artifactID)
 	if err != nil {
 		s.logStoreError("get_blob", err)
 		writeBlobStoreError(writer, err)
@@ -380,7 +393,7 @@ func (s *Server) blob(writer http.ResponseWriter, request *http.Request) {
 			writeBlobError(writer, http.StatusLengthRequired, "MissingContentLength", "artifact block content length is required")
 			return
 		}
-		if err := s.store.StageBlock(scope, record.JobBackendID, record.ID, request.URL.Query().Get("blockid"), request.ContentLength, request.Body); err != nil {
+		if err := s.stores(request.Context()).artifacts.StageBlock(scope, record.JobBackendID, record.ID, request.URL.Query().Get("blockid"), request.ContentLength, request.Body); err != nil {
 			s.logStoreError("stage_block", err)
 			writeBlobStoreError(writer, err)
 			return
@@ -393,7 +406,7 @@ func (s *Server) blob(writer http.ResponseWriter, request *http.Request) {
 			writeBlobStoreError(writer, err)
 			return
 		}
-		record, err = s.store.Commit(scope, record.JobBackendID, record.ID, blocks)
+		record, err = s.stores(request.Context()).artifacts.Commit(scope, record.JobBackendID, record.ID, blocks)
 		if err != nil {
 			s.logStoreError("commit_block_list", err)
 			writeBlobStoreError(writer, err)
@@ -405,7 +418,7 @@ func (s *Server) blob(writer http.ResponseWriter, request *http.Request) {
 			writeBlobError(writer, http.StatusNotFound, "BlobNotFound", "artifact was not found")
 			return
 		}
-		file, err := s.store.OpenBlob(record)
+		file, err := s.stores(request.Context()).artifacts.OpenBlob(record)
 		if err != nil {
 			s.logStoreError("open_blob", err)
 			writeBlobStoreError(writer, err)
@@ -442,8 +455,8 @@ func (s *Server) authenticateTwirp(writer http.ResponseWriter, request *http.Req
 	return claims, true
 }
 
-func (s *Server) findArtifact(scope Scope, jobBackendID, name string) (Artifact, error) {
-	records, err := s.store.List(scope, name, 0)
+func (s *Server) findArtifact(ctx context.Context, scope Scope, jobBackendID, name string) (Artifact, error) {
+	records, err := s.stores(ctx).artifacts.List(scope, name, 0)
 	if err != nil {
 		return Artifact{}, err
 	}

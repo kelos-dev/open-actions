@@ -1,0 +1,23 @@
+{{- $replicas := dict "controller" .Values.controller.replicas }}
+{{- if .Values.console.enabled }}
+{{- $_ := set $replicas "console" .Values.console.replicas }}
+{{- end }}
+{{- if and .Values.artifacts.enabled .Values.artifacts.s3.enabled }}
+{{- $_ := set $replicas "artifacts" .Values.artifacts.s3.replicas }}
+{{- end }}
+{{- range $component, $count := $replicas }}
+{{- if gt (int64 $count) 1 }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: open-actions-{{ $component }}
+  namespace: {{ $.Release.Namespace }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: open-actions
+      app.kubernetes.io/component: {{ $component }}
+{{- end }}
+{{- end }}

@@ -97,7 +97,17 @@ jobs concurrently. WorkflowRun workers reconcile different
 repositories concurrently within a Project. GitHub status workers can
 report different commits concurrently and serialize reports for the same
 repository, commit, and workflow path. The Helm deployment enables leader
-election. Enable `--leader-elect` when running multiple controller replicas.
+election and runs one controller replica by default. Every ready replica accepts
+GitHub webhooks. One elected replica reconciles Kubernetes resources. If it
+fails, reconciliation resumes after a standby acquires the lease. Enable
+`--leader-elect` when running multiple controllers outside the chart.
+
+The Console also defaults to one replica. Set `controller.replicas` and
+`console.replicas` to two or more for failover. Console replicas share an
+authentication Secret, so authenticated requests can reach any ready Pod. For replicated
+components the chart permits one voluntary eviction at a time. The scheduler
+spreads replicas across eligible nodes with a maximum skew of one. Node failover
+requires replicas on separate healthy nodes and an available Kubernetes API.
 
 `--max-job-timeout` is the cluster-wide upper bound for workflow job execution
 and defaults to `6h`. It must be a positive whole number of minutes. The Helm
@@ -2124,7 +2134,7 @@ or attempts. Anyone who can read a job authentication Secret can impersonate
 that job until the token expires. Signed upload and
 download URLs grant access only to one artifact and operation, expire with the
 job credential, and do not contain the runtime token. Artifact bytes and
-metadata are stored on the artifact volume, not in Kubernetes API objects.
+metadata live in the artifact service’s configured storage backend.
 The chart exposes the service only through a cluster-internal `ClusterIP` and
 uses HTTP inside the cluster. Treat the job network as trusted or apply network
 policies that restrict access to the artifact service; do not expose that
@@ -2162,28 +2172,78 @@ cleanup pass; cleanup resumes after artifact service restarts. Deleting a
 WorkflowRun does not delete its artifacts before their artifact retention
 expires.
 
-The Helm chart enables a standalone artifact service as a one-replica
-StatefulSet. Its volume claim template provisions a 20 GiB `ReadWriteOnce`
-PersistentVolumeClaim by default and retains that claim when the StatefulSet is
-deleted or scaled down. The StatefulSet replaces its only Pod sequentially;
-its headless Service governs Pod identity, while workflow jobs use the separate
-`open-actions-artifacts` ClusterIP Service. Controller rollouts do not interrupt
-uploads or cleanup. The artifact service does not use the Kubernetes API and
-its service account token is not mounted.
+#### Artifact storage
 
-The startup probe gives the artifact server about five minutes to finish
-cleanup and respond on `/healthz` before Kubernetes restarts the container.
+The default installation runs one artifact server with a 20 GiB
+`ReadWriteOnce` claim. The StatefulSet retains the claim on deletion or scale
+down. Artifact, cache, and archived log requests pause during Pod replacement.
+
+For high availability, configure a private S3-compatible bucket and a prefix
+dedicated to this installation, then set `artifacts.s3.replicas` to two or more.
+S3 mode defaults to one replica. All ready artifact replicas accept reads and
+writes through the same `open-actions-artifacts` Service. Uploads, cache
+reservations, log chunks, and their metadata are shared through the bucket.
+If a Pod exits, a request in flight can fail. Another replica can serve
+acknowledged data and continue an upload using the same credentials and URLs.
+Retrying an interrupted cache or artifact block on another replica takes over
+its quota reservation. The hourly cleanup releases abandoned reservations that
+are at least one hour old.
+Availability depends on the bucket and its network endpoint.
+
+Use a path-style endpoint with strongly consistent reads and listings. The
+provider must enforce conditional creates (`If-None-Match: *`), updates
+(`If-Match`), and deletes (`If-Match`). Replicas check these preconditions
+at startup. Grant the artifact service access to list its prefix, read, write
+and delete its objects, and abort incomplete multipart uploads. For a versioned
+bucket, configure lifecycle rules for noncurrent versions. A lifecycle rule
+that aborts incomplete multipart uploads also reclaims uploads interrupted by
+Pod loss. Leave expiration of current objects to Open Actions.
+[S3 conditional requests](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-requests.html)
+
+Create the bucket and store its access key ID and secret access key in a
+Kubernetes Secret in the release namespace. This example reads both values
+from files.
+
+```console
+kubectl -n open-actions-system create secret generic open-actions-s3 \
+  --from-file=access-key=./access-key --from-file=secret-key=./secret-key
+```
+
+Pass the following values to `open-actions install --values`, substituting your
+endpoint, region, and bucket.
+
+```yaml
+artifacts:
+  s3:
+    enabled: true
+    endpoint: https://s3.us-east-1.amazonaws.com
+    region: us-east-1
+    bucket: example-open-actions
+    prefix: open-actions
+    credentialsSecretName: open-actions-s3
+    replicas: 2
+```
+
+S3 mode deploys `deployment/open-actions-artifacts`. Each Pod uses local
+ephemeral storage while validating uploads. Allow space for each archive
+being validated concurrently. The credentials Secret is mounted only in the
+artifact Pods. Restart the Deployment after rotating its S3 credentials.
+
+Switching backends starts serving the data in the selected backend. Existing
+artifacts, caches, and logs on a PVC are not imported into the bucket.
+Before switching, drain active jobs and downloads, save any retained output
+you need, and scale the artifact workload to zero before applying the new
+values. Keep the original volume and signing Secrets if you need to switch back.
 
 The controller and artifact service share an artifact credential signing key.
 By default, the chart generates that key in the
 `open-actions-artifact-auth` Secret. Set `artifacts.signingKeySecretName` and
 `artifacts.signingKeyKey` to use an externally managed key of at least 32 bytes.
 Anyone who can read the key can mint artifact credentials. After rotating an
-external key, restart the `open-actions-controller` Deployment and the
-`open-actions-artifacts` StatefulSet; tokens and signed URLs
+external key, restart the controller and artifact workloads. Tokens and signed URLs
 issued with the previous key stop working.
 
-Set
+In filesystem mode, set
 `artifacts.persistence.existingClaim` to use a provisioned claim, or configure
 its storage class, access modes, and size through the chart. The PVC must have
 capacity for all retained attempts, not just the per-attempt limit. Disabling
@@ -2243,8 +2303,8 @@ after seven days without access by default. Capacity pressure evicts finalized
 entries in least-recently-used order, within the repository quota or across
 Projects for the service-wide quota. Pending uploads consume capacity and are
 not evicted while being uploaded. Cleanup runs on lookup or reservation, at
-startup, and hourly. Metadata and blobs persist under the volume's `cache/`
-subdirectory; cache eviction never deletes artifacts.
+startup, and hourly. Cache metadata and blobs use the selected artifact storage backend.
+Cache eviction affects cache entries only.
 
 The chart enables caching with `artifacts.cache.enabled=true`. Configure
 `artifacts.cache.maxEntryBytes`, `maxRepositoryBytes`, and `maxTotalBytes` to set
@@ -2255,10 +2315,10 @@ server accepts corresponding `--cache-max-entry-bytes`,
 `--cache-max-repository-bytes`, `--cache-max-total-bytes`, and
 `--cache-retention-days` flags. Set `--cache-enabled=false` on both the
 controller and service to disable caching outside Helm. Disabling
-`artifacts.enabled` disables both services. Size the shared PVC for retained
-artifacts, caches, and temporary upload/assembly space; cache quotas do not
-reserve space for artifacts or replace volume capacity planning. Use one
-service replica; its metadata coordination is local to that process.
+`artifacts.enabled` disables both services. In filesystem mode, size the PVC for retained
+artifacts, caches, logs, and temporary upload space. In S3 mode, cache quotas
+apply across all artifact replicas. Concurrent updates to different cache entries
+can contend on the shared catalog, including when recording access for eviction.
 
 BuildKit can use `--cache-from type=gha,version=2` and
 `--cache-to type=gha,version=2,mode=max` with a Docker-capable Runner and a
@@ -2341,10 +2401,10 @@ valid. These limits are independent of artifact quotas and `retention-days`
 inputs. The Helm values are `artifacts.logRetentionDays`,
 `artifacts.maxLogBytes`, and `artifacts.maxLogChunks`.
 
-Archives share the artifact service's volume and survive service restarts when
-persistent storage is enabled. Size that volume for all retained artifacts,
-caches, and logs, including encoded storage overhead. Each chunk uses a separate
-file, so filesystem blocks and metadata consume capacity beyond `maxLogBytes`.
+Archives use the artifact service’s storage backend. With S3, each chunk
+is an object in the bucket. With a PVC, size the volume for all retained
+artifacts, caches, and logs, including encoded storage overhead. Each chunk uses
+a separate file, so filesystem blocks and metadata consume capacity beyond `maxLogBytes`.
 Steady low-volume output can create one chunk file per second, or about 21,600
 files over six hours. Provision and monitor free filesystem inodes as well as
 bytes (`df -i` and `df -h` on the mounted volume). Budget one inode per retained
@@ -2361,7 +2421,7 @@ longer jobs that need more per-second chunks.
 Deleting a WorkflowRun removes its
 Console log routes but leaves archive bytes until log retention expires.
 `artifacts.enabled=false` disables archiving for jobs started afterward;
-`artifacts.persistence.enabled=false` loses archives when the service Pod is
+in filesystem mode, `artifacts.persistence.enabled=false` loses archives when the service Pod is
 replaced. Existing jobs keep the log source selected when they were started.
 
 For a manual installation, configure the Console with `--log-service-url` and
@@ -2372,8 +2432,7 @@ matches its artifact credential signing key. The Helm chart generates the
 log-read key in `open-actions-log-read-auth`, mounts it in those two components,
 and keeps the artifact signing key out of the Console's volumes. Configure an
 external read-key Secret with `artifacts.logReadKeySecretName` and
-`artifacts.logReadKeyKey`. Restart the Console Deployment and artifact
-StatefulSet after rotating the read key. This rotation invalidates log-read
+`artifacts.logReadKeyKey`. Restart the Console and artifact workloads after rotating the read key. This rotation invalidates log-read
 tokens without changing artifact credentials.
 
 Archived logs have the same public read access as other Console logs; protect

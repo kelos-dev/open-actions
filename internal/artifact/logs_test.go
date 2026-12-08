@@ -38,6 +38,11 @@ func TestJobLogAuthenticationAndPersistence(t *testing.T) {
 	}
 	httpServer := httptest.NewServer(server.Handler())
 	defer httpServer.Close()
+	checkLogProtocol(t, httpServer, tokens, readTokens)
+}
+
+func checkLogProtocol(t *testing.T, httpServer *httptest.Server, tokens *TokenCodec, readTokens *joblog.ReadTokenCodec) {
+	t.Helper()
 	client, err := joblog.NewClient(httpServer.URL, httpServer.Client())
 	if err != nil {
 		t.Fatal(err)

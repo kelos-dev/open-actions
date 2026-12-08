@@ -365,28 +365,9 @@ func (s *Store) beginRangeCommitLocked(tenant Tenant, id, size int64) (Entry, []
 	if e.Uploaded {
 		return e, nil, nil
 	}
-	offsets := make([]int64, 0, len(e.Blocks))
-	for block := range e.Blocks {
-		text, ok := strings.CutPrefix(block, "range:")
-		offset, err := strconv.ParseInt(text, 10, 64)
-		if !ok || err != nil || offset < 0 {
-			return Entry{}, nil, ErrInvalid
-		}
-		offsets = append(offsets, offset)
-	}
-	slices.Sort(offsets)
-	blocks := make([]string, 0, len(offsets))
-	var end int64
-	for _, offset := range offsets {
-		if offset != end {
-			return Entry{}, nil, ErrInvalid
-		}
-		block := "range:" + strconv.FormatInt(offset, 10)
-		end += e.Blocks[block]
-		blocks = append(blocks, block)
-	}
-	if end != size {
-		return Entry{}, nil, ErrInvalid
+	blocks, err := orderedRanges(e.Blocks, size)
+	if err != nil {
+		return Entry{}, nil, err
 	}
 	if size == 0 {
 		if s.active[id] > 0 || s.committing[id] {
@@ -397,6 +378,33 @@ func (s *Store) beginRangeCommitLocked(tenant Tenant, id, size int64) (Entry, []
 	}
 	e, err = s.beginCommitLocked(tenant, id, blocks)
 	return e, blocks, err
+}
+
+func orderedRanges(parts map[string]int64, size int64) ([]string, error) {
+	offsets := make([]int64, 0, len(parts))
+	for block := range parts {
+		text, ok := strings.CutPrefix(block, "range:")
+		offset, err := strconv.ParseInt(text, 10, 64)
+		if !ok || err != nil || offset < 0 {
+			return nil, ErrInvalid
+		}
+		offsets = append(offsets, offset)
+	}
+	slices.Sort(offsets)
+	blocks := make([]string, 0, len(offsets))
+	var end int64
+	for _, offset := range offsets {
+		if offset != end {
+			return nil, ErrInvalid
+		}
+		block := "range:" + strconv.FormatInt(offset, 10)
+		end += parts[block]
+		blocks = append(blocks, block)
+	}
+	if end != size {
+		return nil, ErrInvalid
+	}
+	return blocks, nil
 }
 
 func (s *Store) commit(e Entry, blocks []string) error {
@@ -514,25 +522,45 @@ func (s *Store) Finalize(tenant Tenant, ref, owner, key, version string, size in
 }
 
 func (s *Store) Lookup(tenant Tenant, refs []string, key, version string, restore []string) (Entry, error) {
-	if err := ValidateKey(key, version); err != nil {
+	if err := validateLookup(key, version, restore); err != nil {
 		return Entry{}, err
-	}
-	if len(restore) > 10 {
-		return Entry{}, ErrInvalid
-	}
-	for _, prefix := range restore {
-		if err := ValidateKey(prefix, version); err != nil {
-			return Entry{}, err
-		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.cleanupLocked(); err != nil {
 		return Entry{}, err
 	}
+	match, err := matchEntry(s.entries, tenant, refs, key, version, restore)
+	if err != nil {
+		return Entry{}, err
+	}
+	match.AccessedAt = s.now().UTC()
+	if err := s.save(match); err != nil {
+		return Entry{}, err
+	}
+	s.entries[match.ID] = match
+	return match, nil
+}
+
+func validateLookup(key, version string, restore []string) error {
+	if err := ValidateKey(key, version); err != nil {
+		return err
+	}
+	if len(restore) > 10 {
+		return ErrInvalid
+	}
+	for _, prefix := range restore {
+		if err := ValidateKey(prefix, version); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func matchEntry(entries map[int64]Entry, tenant Tenant, refs []string, key, version string, restore []string) (Entry, error) {
 	for _, ref := range refs {
 		candidates := []Entry{}
-		for _, e := range s.entries {
+		for _, e := range entries {
 			if e.Tenant == tenant && e.Ref == ref && e.Version == version && e.Finalized {
 				candidates = append(candidates, e)
 			}
@@ -558,11 +586,6 @@ func (s *Store) Lookup(tenant Tenant, refs []string, key, version string, restor
 				}
 			}
 			if match != nil {
-				match.AccessedAt = s.now().UTC()
-				if err := s.save(*match); err != nil {
-					return Entry{}, err
-				}
-				s.entries[match.ID] = *match
 				return *match, nil
 			}
 		}
@@ -586,7 +609,7 @@ func (s *Store) List(tenant Tenant, refs []string, prefix string) ([]Entry, erro
 	return entries, nil
 }
 
-func (s *Store) Open(tenant Tenant, id int64) (*os.File, Entry, error) {
+func (s *Store) Open(tenant Tenant, id int64) (io.ReadSeekCloser, Entry, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, err := s.getLocked(tenant, id)
@@ -630,15 +653,28 @@ func stagedSize(e Entry) int64 {
 }
 
 func (s *Store) makeRoomLocked(tenant Tenant, incoming, except int64) error {
+	victims, err := evictionVictims(s.entries, s.reserved, s.limits, tenant, incoming, except, func(id int64) bool { return s.active[id] > 0 || s.committing[id] })
+	if err != nil {
+		return err
+	}
+	for _, id := range victims {
+		if err := s.remove(id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func evictionVictims(entries map[int64]Entry, reserved map[int64]int64, limits Limits, tenant Tenant, incoming, except int64, busy func(int64) bool) ([]int64, error) {
 	var total, repository int64
 	candidates := []Entry{}
-	for id, e := range s.entries {
-		size := stagedSize(e) + s.reserved[id]
+	for id, e := range entries {
+		size := stagedSize(e) + reserved[id]
 		total += size
 		if e.Tenant == tenant {
 			repository += size
 		}
-		if e.Finalized && id != except && s.active[id] == 0 && !s.committing[id] {
+		if e.Finalized && id != except && !busy(id) {
 			candidates = append(candidates, e)
 		}
 	}
@@ -654,33 +690,28 @@ func (s *Store) makeRoomLocked(tenant Tenant, incoming, except int64) error {
 		}
 	}
 	for _, e := range candidates {
-		if repository+incoming <= s.limits.MaxRepositoryBytes {
+		if repository+incoming <= limits.MaxRepositoryBytes {
 			break
 		}
 		if e.Tenant == tenant {
 			selectEntry(e)
 		}
 	}
-	if repository+incoming > s.limits.MaxRepositoryBytes {
-		return ErrLimit
+	if repository+incoming > limits.MaxRepositoryBytes {
+		return nil, ErrLimit
 	}
 	for _, e := range candidates {
-		if total+incoming <= s.limits.MaxTotalBytes {
+		if total+incoming <= limits.MaxTotalBytes {
 			break
 		}
 		if !selected[e.ID] {
 			selectEntry(e)
 		}
 	}
-	if total+incoming > s.limits.MaxTotalBytes {
-		return ErrLimit
+	if total+incoming > limits.MaxTotalBytes {
+		return nil, ErrLimit
 	}
-	for _, id := range victims {
-		if err := s.remove(id); err != nil {
-			return err
-		}
-	}
-	return nil
+	return victims, nil
 }
 
 func (s *Store) remove(id int64) error {

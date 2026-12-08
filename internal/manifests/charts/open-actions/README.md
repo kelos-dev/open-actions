@@ -55,13 +55,13 @@ defaults to `true`; set it to `false` to disable cache credentials and endpoints
 default to 10 GiB and must be ordered by entry, repository, and total. Entries
 expire after `artifacts.cache.retentionDays` days without access (default 7),
 and finalized entries are evicted in least-recently-used order under capacity
-pressure. These limits are separate from artifact quotas. Size the shared PVC
+pressure. These limits are separate from artifact quotas. In filesystem mode, size the PVC
 for both services and temporary upload space. See the
 [cache reference](../../../../docs/reference.md#workflow-caches) for supported
 clients, scope rules, and configuration.
 
-The chart enables the internal artifact service as a standalone, one-replica
-StatefulSet. By default, its volume claim template provisions persistent
+By default the internal artifact service runs as a one-replica
+StatefulSet. Its volume claim template provisions persistent
 storage for content and metadata and retains the claim when the StatefulSet is
 deleted or scaled down. The StatefulSet replaces its only Pod sequentially;
 its headless Service governs Pod identity, while workflow jobs use the separate
@@ -76,6 +76,11 @@ quota. Storage administrators and principals that can mount or snapshot the
 claim can read artifact content. Use storage-class encryption and access
 controls appropriate for workflow output.
 
+For high availability, set `artifacts.s3.enabled=true`, supply a bucket, endpoint,
+and credentials Secret, and set `artifacts.s3.replicas` to two or more. Each
+artifact Pod uses local scratch space and shares artifacts, caches, and
+logs through the bucket. See the [storage requirements and cutover instructions](../../../../docs/reference.md#artifact-storage).
+
 The controller signs job credentials for each job's effective execution timeout
 plus startup and cleanup allowances, and the artifact service validates them
 with a shared key. The chart generates the key in
@@ -83,11 +88,11 @@ with a shared key. The chart generates the key in
 `artifacts.signingKeySecretName` to mount an externally managed Secret and
 `artifacts.signingKeyKey` to select its key, which must contain at least 32
 bytes. Readers of that key can mint artifact credentials. Restart the
-controller Deployment and artifact StatefulSet after rotating an
+controller and artifact workloads after rotating an
 external key; credentials signed with the previous key stop working.
 
 Runner logs are uploaded continuously after secret masking and stored on the
-same volume, independently of kubelet rotation. The Console reads archives
+configured storage backend, independently of kubelet rotation. The Console reads archives
 using a dedicated log-read key shared with the artifact server; the CLI
 downloads them through the Console. The chart generates this key in
 `open-actions-log-read-auth`. Configure `artifacts.logReadKeySecretName` and
@@ -97,15 +102,15 @@ log-read key for log access. Restart the Console and artifact service when
 rotating this key.
 `artifacts.logRetentionDays` defaults to 7 days after the last upload, including
 incomplete jobs, and `artifacts.maxLogBytes` defaults to 1 GiB per job.
-`artifacts.maxLogChunks` caps each job at 32,768 chunk files, including its
-completion record. Account for encoded storage overhead and filesystem inode
-capacity across all retained jobs when sizing the volume. Steady output can
+`artifacts.maxLogChunks` caps each job at 32,768 chunks, including its
+completion record. Account for encoded storage overhead and, in filesystem mode,
+inode capacity across all retained jobs when sizing the volume. Steady output can
 create one file per second; inode exhaustion blocks logs, artifacts, and caches
 even when free bytes remain. Monitor both `df -i` and `df -h`. See
 [runner log retention](../../../../docs/reference.md#runner-log-retention) for
 failure behavior, manual configuration, and upgrade order.
 
-`artifacts.persistence.enabled=false` replaces the claim with an `emptyDir`.
+In filesystem mode, `artifacts.persistence.enabled=false` replaces the claim with an `emptyDir`.
 That setting is suitable for disposable test clusters only because an artifact
 Pod replacement loses artifacts and archived logs. `artifacts.enabled=false`
 omits the artifact Service and disables artifact runtime credentials and log
@@ -131,6 +136,7 @@ controller:
 
 | Value | Default | Description |
 | --- | --- | --- |
+| `controller.replicas` | `1` | Controller replica count |
 | `controller.image.repository` | `ghcr.io/kelos-dev/open-actions-controller` | Controller image repository |
 | `controller.image.tag` | `latest` | Controller image tag |
 | `controller.image.pullPolicy` | `IfNotPresent` | Kubernetes image pull policy |
@@ -163,6 +169,13 @@ controller:
 | `artifacts.cache.maxTotalBytes` | `10737418240` | Maximum cache bytes across all Projects; must be at least `artifacts.cache.maxRepositoryBytes` |
 | `artifacts.cache.retentionDays` | `7` | Expire finalized cache entries after this many days without access |
 | `artifacts.resources` | CPU `50m`/`1`, memory `64Mi`/`256Mi` | Kubernetes resource requests and limits for the artifact server container |
+| `artifacts.s3.enabled` | `false` | Use an S3-compatible bucket for artifacts, caches, and archived logs |
+| `artifacts.s3.replicas` | `1` | Artifact Deployment replicas in S3 mode |
+| `artifacts.s3.endpoint` | `""` | Path-style S3 endpoint origin |
+| `artifacts.s3.region` | `us-east-1` | Region used to sign S3 requests |
+| `artifacts.s3.bucket` | `""` | Existing bucket |
+| `artifacts.s3.prefix` | `open-actions` | Exclusive object key prefix for this installation |
+| `artifacts.s3.credentialsSecretName` | `""` | Existing Secret with `access-key` and `secret-key` entries |
 | `artifacts.persistence.enabled` | `true` | Use StatefulSet-managed persistent storage instead of an ephemeral `emptyDir` |
 | `artifacts.persistence.existingClaim` | `""` | Existing claim to mount instead of creating one from the StatefulSet volume claim template |
 | `artifacts.persistence.storageClass` | `null` | Storage class for the StatefulSet-managed claim; `null` uses the cluster default |

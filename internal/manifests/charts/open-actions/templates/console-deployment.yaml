@@ -19,6 +19,17 @@ spec:
         app.kubernetes.io/name: open-actions
         app.kubernetes.io/component: console
     spec:
+      {{- if gt (int64 .Values.console.replicas) 1 }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          nodeTaintsPolicy: Honor
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: open-actions
+              app.kubernetes.io/component: console
+      {{- end }}
       serviceAccountName: open-actions-console
       securityContext:
         runAsNonRoot: true

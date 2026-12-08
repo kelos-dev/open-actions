@@ -54,7 +54,7 @@ func (s *Server) lookupCacheREST(w http.ResponseWriter, r *http.Request, claims 
 		return
 	}
 	keys := strings.Split(r.URL.Query().Get("keys"), ",")
-	entry, err := s.cacheStore.Lookup(cache.Tenant{ProjectUID: claims.ProjectUID, RepositoryID: claims.RepositoryID}, claims.Cache.ReadRefs, keys[0], r.URL.Query().Get("version"), keys[1:])
+	entry, err := s.stores(r.Context()).cache.Lookup(cache.Tenant{ProjectUID: claims.ProjectUID, RepositoryID: claims.RepositoryID}, claims.Cache.ReadRefs, keys[0], r.URL.Query().Get("version"), keys[1:])
 	if errors.Is(err, cache.ErrNotFound) {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -78,7 +78,7 @@ func (s *Server) listCachesREST(w http.ResponseWriter, r *http.Request, claims T
 		writeCacheRESTError(w, http.StatusForbidden, "cache read denied: job has no cache read access")
 		return
 	}
-	entries, err := s.cacheStore.List(cache.Tenant{ProjectUID: claims.ProjectUID, RepositoryID: claims.RepositoryID}, claims.Cache.ReadRefs, r.URL.Query().Get("key"))
+	entries, err := s.stores(r.Context()).cache.List(cache.Tenant{ProjectUID: claims.ProjectUID, RepositoryID: claims.RepositoryID}, claims.Cache.ReadRefs, r.URL.Query().Get("key"))
 	if err != nil {
 		s.cacheRESTError(w, err)
 		return
@@ -113,11 +113,11 @@ func (s *Server) reserveCacheREST(w http.ResponseWriter, r *http.Request, claims
 		s.cacheRESTError(w, cache.ErrInvalid)
 		return
 	}
-	if input.CacheSize != nil && *input.CacheSize > s.cacheStore.MaxEntryBytes() {
-		writeCacheRESTError(w, http.StatusBadRequest, fmt.Sprintf("cache size %d exceeds the %d-byte entry limit", *input.CacheSize, s.cacheStore.MaxEntryBytes()))
+	if input.CacheSize != nil && *input.CacheSize > s.stores(r.Context()).cache.MaxEntryBytes() {
+		writeCacheRESTError(w, http.StatusBadRequest, fmt.Sprintf("cache size %d exceeds the %d-byte entry limit", *input.CacheSize, s.stores(r.Context()).cache.MaxEntryBytes()))
 		return
 	}
-	entry, err := s.cacheStore.Create(cache.Tenant{ProjectUID: claims.ProjectUID, RepositoryID: claims.RepositoryID}, claims.Cache.WriteRef, claims.WorkflowJobBackendID, input.Key, input.Version)
+	entry, err := s.stores(r.Context()).cache.Create(cache.Tenant{ProjectUID: claims.ProjectUID, RepositoryID: claims.RepositoryID}, claims.Cache.WriteRef, claims.WorkflowJobBackendID, input.Key, input.Version)
 	if err != nil {
 		s.cacheRESTError(w, err)
 		return
@@ -136,7 +136,7 @@ func (s *Server) uploadCacheREST(w http.ResponseWriter, r *http.Request, claims 
 		return
 	}
 	tenant := cache.Tenant{ProjectUID: claims.ProjectUID, RepositoryID: claims.RepositoryID}
-	entry, err := s.cacheStore.Get(tenant, id)
+	entry, err := s.stores(r.Context()).cache.Get(tenant, id)
 	if err != nil {
 		s.cacheRESTError(w, err)
 		return
@@ -169,7 +169,7 @@ func (s *Server) uploadCacheREST(w http.ResponseWriter, r *http.Request, claims 
 			s.cacheRESTError(w, cache.ErrInvalid)
 			return
 		}
-		err = s.cacheStore.StageRange(tenant, id, start, size, r.Body)
+		err = s.stores(r.Context()).cache.StageRange(tenant, id, start, size, r.Body)
 	} else {
 		var input struct {
 			Size *int64 `json:"size"`
@@ -181,9 +181,9 @@ func (s *Server) uploadCacheREST(w http.ResponseWriter, r *http.Request, claims 
 			s.cacheRESTError(w, cache.ErrInvalid)
 			return
 		}
-		err = s.cacheStore.CommitRanges(tenant, id, *input.Size)
+		err = s.stores(r.Context()).cache.CommitRanges(tenant, id, *input.Size)
 		if err == nil {
-			_, err = s.cacheStore.Finalize(tenant, entry.Ref, entry.Owner, entry.Key, entry.Version, *input.Size)
+			_, err = s.stores(r.Context()).cache.Finalize(tenant, entry.Ref, entry.Owner, entry.Key, entry.Version, *input.Size)
 		}
 	}
 	if err != nil {

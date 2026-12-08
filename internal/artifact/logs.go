@@ -12,7 +12,8 @@ import (
 
 func (s *Server) jobLogs(writer http.ResponseWriter, request *http.Request) {
 	writer.Header().Set("Cache-Control", "no-store")
-	if s.logs == nil {
+	logs := s.stores(request.Context()).logs
+	if logs == nil {
 		http.NotFound(writer, request)
 		return
 	}
@@ -28,7 +29,7 @@ func (s *Server) jobLogs(writer http.ResponseWriter, request *http.Request) {
 			http.Error(writer, "invalid log chunk", http.StatusBadRequest)
 			return
 		}
-		err = s.logs.Append(claims.WorkflowJobBackendID, chunk)
+		err = logs.Append(claims.WorkflowJobBackendID, chunk)
 		switch {
 		case errors.Is(err, joblog.ErrConflict):
 			http.Error(writer, err.Error(), http.StatusConflict)
@@ -56,7 +57,7 @@ func (s *Server) jobLogs(writer http.ResponseWriter, request *http.Request) {
 		http.Error(writer, "invalid log sequence", http.StatusBadRequest)
 		return
 	}
-	chunk, err := s.logs.Read(parts[0], sequence)
+	chunk, err := logs.Read(parts[0], sequence)
 	if errors.Is(err, joblog.ErrNotFound) {
 		http.NotFound(writer, request)
 		return

@@ -23,14 +23,7 @@ import (
 
 func TestArtifactProtocolUploadsAndDownloadsAcrossJobs(t *testing.T) {
 	now := time.Unix(1000, 0)
-	scope := Scope{ProjectUID: "project-uid", RepositoryID: 123, RootRunUID: "root-uid", RunUID: "run-uid", Attempt: 1}
-	uploaderClaims := testClaims("upload-job-uid")
-	uploaderClaims.Scope = scope
-	downloaderClaims := testClaims("download-job-uid")
-	downloaderClaims.Scope = scope
 	codec := testTokenCodec(t)
-	uploaderToken := testRuntimeToken(t, codec, now, uploaderClaims)
-	downloaderToken := testRuntimeToken(t, codec, now, downloaderClaims)
 	store, err := NewStore(t.TempDir(), testLimits())
 	if err != nil {
 		t.Fatal(err)
@@ -49,6 +42,19 @@ func TestArtifactProtocolUploadsAndDownloadsAcrossJobs(t *testing.T) {
 	testServer.Config.Handler = service.Handler()
 	testServer.Start()
 	defer testServer.Close()
+
+	checkArtifactProtocol(t, publicURL, codec, now)
+}
+
+func checkArtifactProtocol(t *testing.T, publicURL string, codec *TokenCodec, now time.Time) {
+	t.Helper()
+	scope := Scope{ProjectUID: "project-uid", RepositoryID: 123, RootRunUID: "root-uid", RunUID: "run-uid", Attempt: 1}
+	uploaderClaims := testClaims("upload-job-uid")
+	uploaderClaims.Scope = scope
+	downloaderClaims := testClaims("download-job-uid")
+	downloaderClaims.Scope = scope
+	uploaderToken := testRuntimeToken(t, codec, now, uploaderClaims)
+	downloaderToken := testRuntimeToken(t, codec, now, downloaderClaims)
 
 	create := postArtifact(t, publicURL, "CreateArtifact", uploaderToken, map[string]any{
 		"workflow_run_backend_id": "run-uid", "workflow_job_run_backend_id": "upload-job-uid",
