@@ -254,6 +254,11 @@ func (r *WorkflowRunReconciler) ensureWorkflowRunIdentity(ctx context.Context, r
 	run.Status.Identity = &actionsv1alpha1.WorkflowRunIdentityStatus{
 		ID: id, Number: number, Attempt: attempt,
 	}
+	if github := project.Spec.Source.GitHub; github != nil && github.StatusReporting != nil {
+		run.Status.Source = &actionsv1alpha1.WorkflowRunSourceStatus{GitHub: &actionsv1alpha1.GitHubWorkflowRunStatus{
+			StatusReportingMode: github.StatusReporting.Mode,
+		}}
+	}
 	if r.ConsoleURL != "" {
 		run.Status.Identity.URL = workflowRunConsoleURL(r.ConsoleURL, run)
 	}

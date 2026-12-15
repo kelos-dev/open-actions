@@ -40,6 +40,24 @@ func TestProjectAcceptsValueSources(t *testing.T) {
 	validateSample(t, crd, "actions_v1alpha1_project-values.yaml")
 }
 
+func TestProjectGitHubStatusReportingMode(t *testing.T) {
+	crd, _ := loadCRD(t, "actions.kelos.dev_projects.yaml")
+	spec := storageVersion(t, crd).Schema.OpenAPIV3Schema.Properties["spec"]
+	reporting := spec.Properties["source"].Properties["github"].Properties["statusReporting"]
+	mode := reporting.Properties["mode"]
+	if mode.Default == nil || string(mode.Default.Raw) != `"Job"` || slices.Contains(reporting.Required, "mode") {
+		t.Fatalf("statusReporting.mode schema = %#v", mode)
+	}
+	object := loadSample(t, "actions_v1alpha1_project.yaml")
+	github := object["spec"].(map[string]any)["source"].(map[string]any)["github"].(map[string]any)
+	for _, mode := range []string{"Job", "Workflow", "Disabled", "Invalid"} {
+		github["statusReporting"] = map[string]any{"mode": mode}
+		if errs := validateObject(t, crd, object, nil); (len(errs) == 0) != (mode != "Invalid") {
+			t.Errorf("status reporting mode %q: validation errors = %v", mode, errs.ToAggregate())
+		}
+	}
+}
+
 func TestProjectRepositoryValueSourcesContract(t *testing.T) {
 	crd, _ := loadCRD(t, "actions.kelos.dev_projects.yaml")
 	for _, test := range []struct {

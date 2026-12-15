@@ -221,6 +221,21 @@ spec:
                         - key
                         type: object
                         x-kubernetes-map-type: atomic
+                      statusReporting:
+                        description: |-
+                          StatusReporting selects how commit-scoped runs report to GitHub. Omit
+                          it to publish a separate status for each expanded job.
+                        properties:
+                          mode:
+                            default: Job
+                            description: Mode selects per-job statuses, one workflow
+                              status, or no reporting.
+                            enum:
+                            - Job
+                            - Workflow
+                            - Disabled
+                            type: string
+                        type: object
                       webhookSecretRef:
                         description: |-
                           WebhookSecretRef selects the secret used to authenticate GitHub webhook

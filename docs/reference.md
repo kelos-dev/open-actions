@@ -66,16 +66,17 @@ defaults to the GitHub server URL and is used only to fetch external action
 repositories. Set it explicitly when actions are hosted on another server. The
 controller's optional `--console-url` sets the direct target link on GitHub
 commit statuses for push, pull request, and merge-group runs and supplies
-workflow run and stale-query URLs to job contexts. Open Actions publishes one
-commit-status context for each expanded WorkflowJob. Each status targets the
+workflow run and stale-query URLs to job contexts. By default, Open Actions
+publishes one commit-status context per expanded WorkflowJob, linking to the
 corresponding job in the Console. This is narrower than GitHub Actions' check
 suite and per-job check-run model, and does not populate a pull request's Checks
 tab. This compatibility gap is tracked in
 [issue #162](https://github.com/kelos-dev/open-actions/issues/162).
-Workflow validation failures publish a workflow-level status linking to the run
-in the Console only when they occur before any jobs are created.
+In the default mode, validation failures publish a separate status linking to
+the run in the Console only when they occur before any jobs are created. See
+[GitHub commit status reporting](#github-commit-status-reporting) for other modes.
 
-GitHub job statuses are reported asynchronously. Slow status requests and
+GitHub statuses are reported asynchronously. Slow status requests and
 reporting retries do not delay dependency readiness or workflow cancellation.
 WorkflowRun deletion still waits for the final GitHub report to succeed or for
 reporting to be judged permanently unavailable. GitHub statuses can lag behind
@@ -83,7 +84,7 @@ the workflow's Kubernetes status. Workflow discovery and runner credential
 creation still require GitHub API access and remain subject to its rate limits.
 
 The status reporter records attempted reports in Kubernetes before sending them
-to GitHub. After initial recovery, normal job status transitions do not read
+to GitHub. After initial recovery, normal status transitions do not read
 GitHub status history. Retries check reports that may have reached GitHub before
 their result was recorded, including after a controller restart. Validation
 recovery remembers when no recoverable validation status exists for the
@@ -517,7 +518,53 @@ source type and GitHub App and installation IDs are immutable. Only one project
 per controller scope may claim an installation. The earliest-created project
 retains the claim, and later duplicates remain unconfigured until the owner is deleted.
 A `WorkflowRun` records provider-specific event data under its own immutable
-`spec.source` union. Each WorkflowJob records its GitHub commit status under
+`spec.source` union.
+
+### GitHub commit status reporting
+
+Set `spec.source.github.statusReporting.mode` on the Project to choose which
+commit statuses to publish for pushes, ordinary pull requests, and merge groups.
+For example, to publish a single context for a workflow with many matrix jobs,
+include this setting alongside the GitHub App configuration.
+
+```yaml
+spec:
+  source:
+    type: GitHub
+    github:
+      statusReporting:
+        mode: Workflow
+```
+
+| Mode | GitHub commit statuses |
+| --- | --- |
+| `Job` (default) | One context per expanded job, plus a separate context for validation failures before job creation. |
+| `Workflow` | One context per workflow path, including validation failures. The Console link opens the run. |
+| `Disabled` | No job, workflow, or validation reports. Execution and Console visibility are unchanged. |
+
+Each attempt uses the Project setting when the controller allocates its run
+identity. `WorkflowRun.status.source.github.statusReportingMode` records that
+choice, with an absent value meaning `Job`. In `Job` mode, GitHub status writes
+scale with the number of matrix combinations. In `Workflow` mode a typical run
+publishes one pending and one final status regardless of matrix size. A run
+that has already finished when first reported sends only its final status.
+
+Changing modes leaves existing attempts in their selected mode. Update required
+status checks in branch protection when switching modes, since a required
+context that is no longer published can block merges.
+
+In `Workflow` mode, the context is `Open Actions / <workflow path>`, for example
+`Open Actions / .open-actions/workflows/ci.yaml`. The shortening and case rules
+below apply to the path. The status is `pending` while the run is unfinished.
+The final report follows the run's `Succeeded` condition. A successful run
+reports `success`, including when jobs were skipped or their failures tolerated.
+Cancellation, superseded revisions, and timeouts report `error`. Other failures
+report `failure`, including a rerun that loses required job history during
+planning after its identity was allocated. A rerun rejected before identity
+allocation publishes no status. The accepted state and digest are recorded in
+`WorkflowRun.status.source.github.commitStatus`.
+
+In `Job` mode, each WorkflowJob records its GitHub commit status under
 `status.source.github.commitStatus`. For push, ordinary pull request, and
 merge-group runs, job contexts use
 `Open Actions / <workflow name> / <job display name>` and include the job ID when
@@ -537,7 +584,7 @@ can overwrite each other. The controller records a
 `GitHubStatusContextCollision` Warning event on the WorkflowRun when it detects
 this configuration.
 
-If workflow validation fails before any jobs are created, the WorkflowRun
+In `Job` mode, if validation fails before any jobs are created, the WorkflowRun
 publishes a `failure` status with description
 `Workflow validation failed` and context
 `Open Actions validation / <workflow path>`.
@@ -586,7 +633,7 @@ A duration shorter than one second is `0s`. Skipped jobs and jobs without a
 valid execution duration report only the status text. Reruns use the same
 description format.
 
-The newest matching WorkflowRun owns the job and validation contexts, so reports
+The newest matching WorkflowRun in each mode owns its contexts, so reports
 from older executions cannot replace its statuses. A later execution for the
 same event and ref, or the same pull request, supersedes its earlier execution.
 
@@ -664,10 +711,10 @@ completed runner Pod before removing job credentials and releasing the Runner,
 so they do not depend on Pod log retention.
 `spec.continueOnError` records the resolved job-level `continue-on-error`
 Boolean and defaults to `false`. A tolerated failure keeps `status.result` set
-to `failure`, its outputs, and its individual GitHub commit status. It is
-counted in `WorkflowRun.status.jobs.failed`, but satisfies dependencies and
-does not fail the workflow or trigger matrix fail-fast. The persisted decision
-is reused across controller restarts.
+to `failure` and preserves its outputs. In `Job` mode its GitHub status also
+reports failure. The failure counts toward `WorkflowRun.status.jobs.failed`,
+but satisfies dependencies and does not fail the workflow or trigger matrix
+fail-fast. The persisted decision is reused across controller restarts.
 `WorkflowRun.status.jobs.timedOut` counts jobs whose `Succeeded` condition has
 reason `JobTimedOut`; those jobs retain `failure` as their `status.result` for
 dependency evaluation.
@@ -1486,12 +1533,12 @@ Child resources carry `actions.kelos.dev/project-uid`, `runner-uid`,
 `runner-set-uid`, `workflow-run-uid`, and `workflow-job-uid` labels where
 applicable. WorkflowRun
 objects carry `actions.kelos.dev/workflow-run-root-uid`, which groups attempts
-in the same rerun lineage. WorkflowRuns with GitHub job status reporting enabled
+in the same rerun lineage. WorkflowRuns with GitHub status reporting enabled
 also carry `actions.kelos.dev/project-uid` and the opaque, controller-owned
 `actions.kelos.dev/github-status-key` label. The Project UID label anchors the
 immutable reporting boundary. Within that namespace and Project identity, the
-status key groups runs that target the same repository, revision, and
-repository-relative workflow path. Users must not set or modify either label
+status key groups runs with the same reporting mode, repository, revision,
+and repository-relative workflow path. Users must not set or modify either label
 on a WorkflowRun. A Project-owned ConfigMap records the current reporter and
 uses a short-lived lease to serialize GitHub status writes. When that run is
 deleted, a surviving matching run can become the reporter. The controller
@@ -1707,9 +1754,8 @@ The `job` context supplies `status`, `workflow_ref`, `workflow_sha`,
 `workflow_repository`, and `workflow_file_path`. `status` reflects the job's
 current `success`, `failure`, or `cancelled` state. Job containers and services
 are unsupported, so `job.container` and `job.services` are unavailable. Open
-Actions reports a commit-status context for the workflow and each expanded job.
-It does not supply `job.check_run_id`; each job status links to the Console for
-logs.
+Actions uses [commit statuses](#github-commit-status-reporting) and does
+not supply `job.check_run_id`.
 
 For each expanded matrix job, `strategy` supplies numeric `job-index`,
 `job-total`, and `max-parallel` values and Boolean `fail-fast`; `matrix`
@@ -2028,8 +2074,8 @@ ordinary `pull_request` workflows use a deterministic integration revision. This
 differs from GitHub Actions, which loads native `pull_request_target` workflows
 from the repository's default branch. Review and review-comment events discover
 and execute workflows only from the trusted default branch, so a maintainer
-action cannot execute a fork-controlled workflow definition. Commit statuses
-are reported for `push`, ordinary `pull_request`, and `merge_group` runs.
+action cannot execute a fork-controlled workflow definition. When enabled,
+commit statuses are reported for `push`, ordinary `pull_request`, and `merge_group` runs.
 Ordinary `pull_request` statuses are attached to the pull request head revision.
 Other trigger types, including `pull_request_target`, review events, schedules,
 and manual dispatches, are available in the Console without a commit status.

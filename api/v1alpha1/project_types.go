@@ -154,6 +154,11 @@ type GitHubAppConfiguration struct {
 	// +required
 	WebhookSecretRef corev1.SecretKeySelector `json:"webhookSecretRef"`
 
+	// StatusReporting selects how commit-scoped runs report to GitHub. Omit
+	// it to publish a separate status for each expanded job.
+	// +optional
+	StatusReporting *GitHubStatusReporting `json:"statusReporting,omitempty"`
+
 	// ForkPullRequests controls ordinary pull_request workflows whose code comes
 	// from a fork or Dependabot. Omit it to enable workflows with approval
 	// required, read-only token permissions, and shared Project and repository
@@ -161,6 +166,24 @@ type GitHubAppConfiguration struct {
 	// +optional
 	ForkPullRequests *GitHubForkPullRequestPolicy `json:"forkPullRequests,omitempty"`
 }
+
+// GitHubStatusReporting configures GitHub commit statuses.
+type GitHubStatusReporting struct {
+	// Mode selects per-job statuses, one workflow status, or no reporting.
+	// +kubebuilder:default=Job
+	// +optional
+	Mode GitHubStatusReportingMode `json:"mode,omitempty"`
+}
+
+// GitHubStatusReportingMode selects the scope of GitHub commit statuses.
+// +kubebuilder:validation:Enum=Job;Workflow;Disabled
+type GitHubStatusReportingMode string
+
+const (
+	GitHubStatusReportingJob      GitHubStatusReportingMode = "Job"
+	GitHubStatusReportingWorkflow GitHubStatusReportingMode = "Workflow"
+	GitHubStatusReportingDisabled GitHubStatusReportingMode = "Disabled"
+)
 
 // GitHubForkPullRequestPolicy controls execution of untrusted ordinary pull
 // request workflows. These settings do not apply to pull_request_target.
