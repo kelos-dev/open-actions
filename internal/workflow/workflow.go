@@ -166,21 +166,23 @@ type Trigger struct {
 }
 
 type EventFilter struct {
-	Branches       []string                 `yaml:"branches"`
-	Paths          []string                 `yaml:"paths"`
-	PathsIgnore    []string                 `yaml:"paths-ignore"`
-	Tags           []string                 `yaml:"tags"`
-	Types          []string                 `yaml:"types"`
-	Workflows      []string                 `yaml:"workflows"`
-	Inputs         map[string]WorkflowInput `yaml:"inputs"`
-	Schedules      []Schedule               `yaml:"-"`
-	pathsSet       bool
-	pathsIgnoreSet bool
-	branchesSet    bool
-	tagsSet        bool
-	typesSet       bool
-	workflowsSet   bool
-	inputsSet      bool
+	BranchesIgnore    []string                 `yaml:"branches-ignore"`
+	Branches          []string                 `yaml:"branches"`
+	Paths             []string                 `yaml:"paths"`
+	PathsIgnore       []string                 `yaml:"paths-ignore"`
+	Tags              []string                 `yaml:"tags"`
+	Types             []string                 `yaml:"types"`
+	Workflows         []string                 `yaml:"workflows"`
+	Inputs            map[string]WorkflowInput `yaml:"inputs"`
+	Schedules         []Schedule               `yaml:"-"`
+	pathsSet          bool
+	pathsIgnoreSet    bool
+	branchesSet       bool
+	branchesIgnoreSet bool
+	tagsSet           bool
+	typesSet          bool
+	workflowsSet      bool
+	inputsSet         bool
 }
 
 type WorkflowInput struct {
@@ -1769,6 +1771,12 @@ func validateTrigger(trigger Trigger) error {
 		if filter.typesSet && !eventSupportsTypes(eventName) {
 			return fmt.Errorf("trigger %q does not support activity types", eventName)
 		}
+		if filter.branchesSet && filter.branchesIgnoreSet {
+			return fmt.Errorf("trigger %q cannot define both branches and branches-ignore", eventName)
+		}
+		if err := validateRefPatterns(eventName, "branches-ignore", filter.BranchesIgnore, filter.branchesIgnoreSet, eventSupportsBranches(eventName)); err != nil {
+			return err
+		}
 		if err := validateRefPatterns(eventName, "branch", filter.Branches, filter.branchesSet, eventSupportsBranches(eventName)); err != nil {
 			return err
 		}
@@ -2224,8 +2232,8 @@ func (f *EventFilter) UnmarshalYAML(node *yaml.Node) error {
 		name := node.Content[index].Value
 		value := node.Content[index+1]
 		switch name {
-		case "paths", "paths-ignore":
-			if err := f.decodePaths(name, value); err != nil {
+		case "paths", "paths-ignore", "branches-ignore":
+			if err := f.decodePatterns(name, value); err != nil {
 				return err
 			}
 		case "branches":
@@ -2354,25 +2362,28 @@ func Match(trigger Trigger, event Event) (Event, bool, error) {
 		}
 		return event, false, nil
 	}
+	branch := event.BaseRef
 	if event.Name == "push" {
+		hasBranchFilter := filter.branchesSet || filter.branchesIgnoreSet
 		switch {
 		case strings.HasPrefix(event.Ref, "refs/heads/"):
-			if (filter.tagsSet && !filter.branchesSet) || (filter.branchesSet && !matchesPatterns(filter.Branches, event.RefName)) {
+			if filter.tagsSet && !hasBranchFilter {
 				return event, false, nil
 			}
+			branch = event.RefName
 		case strings.HasPrefix(event.Ref, "refs/tags/"):
-			if (filter.branchesSet && !filter.tagsSet) || (filter.tagsSet && !matchesPatterns(filter.Tags, event.RefName)) {
+			if (hasBranchFilter && !filter.tagsSet) || (filter.tagsSet && !matchesPatterns(filter.Tags, event.RefName)) {
 				return event, false, nil
 			}
+			return event, true, nil
 		default:
 			return event, false, nil
 		}
 	}
-	branch := event.RefName
-	if event.Name == "pull_request" || event.Name == "pull_request_target" || event.Name == "merge_group" || event.Name == "workflow_run" {
-		branch = event.BaseRef
+	if len(filter.Branches) > 0 && !matchesPatterns(filter.Branches, branch) {
+		return event, false, nil
 	}
-	if event.Name != "push" && len(filter.Branches) > 0 && !matchesPatterns(filter.Branches, branch) {
+	if len(filter.BranchesIgnore) > 0 && matchesPatterns(filter.BranchesIgnore, branch) {
 		return event, false, nil
 	}
 	if filter.NeedsChangedFiles(event) {

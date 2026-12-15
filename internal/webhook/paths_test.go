@@ -51,6 +51,7 @@ func TestDeliveryPushPathFilters(t *testing.T) {
 		{name: "large push still enforces branches", before: revision.BaseSHA, after: revision.HeadSHA, filter: "branches: [release]\n    paths: ['**']", commitCount: 1001},
 		{name: "tag bypasses path filters", after: revision.HeadSHA, filter: "paths: ['src/**']", ref: "refs/tags/v1", want: 2},
 		{name: "deleted branch", before: revision.BaseSHA, after: zeroGitSHA, filter: "paths: ['**']", deleted: true},
+		{name: "ignored branch needs no diff", after: revision.HeadSHA, filter: "branches-ignore: [main]\n    paths: ['**']"},
 		{name: "nonmatching branch needs no diff", after: revision.HeadSHA, filter: "branches: [release]\n    paths: ['**']"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -132,6 +133,8 @@ func TestDeliveryPullRequestPathFilters(t *testing.T) {
 		{"same repository head changes", "paths: ['head.txt']", 2, true},
 		{"base changes excluded", "paths: ['.open-actions/workflows/ci.yaml']", 0, false},
 		{"ignore head changes", "paths-ignore: ['head.txt']", 0, false},
+		{"ignored base", "branches-ignore: [main]\n    paths: ['head.txt']", 0, false},
+		{"included base", "branches-ignore: [release]\n    paths: ['head.txt']", 2, false},
 		{"branch and path filters", "branches: [release]\n    paths: ['head.txt']", 0, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

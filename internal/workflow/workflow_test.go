@@ -1450,7 +1450,7 @@ func TestParseRejectsInvalidOrUnavailableWorkflowExpressions(t *testing.T) {
 }
 
 func TestParseRejectsUnknownTriggerField(t *testing.T) {
-	_, err := Parse([]byte("name: CI\non:\n  push:\n    branches-ignore: [main]\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo test\n"))
+	_, err := Parse([]byte("name: CI\non:\n  push:\n    unknown-filter: [main]\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo test\n"))
 	if err == nil {
 		t.Fatal("Parse() accepted an unsupported trigger field")
 	}
@@ -1643,5 +1643,38 @@ func TestJobTimeoutSurvivesPersistedPlanning(t *testing.T) {
 				t.Fatalf("timeout = %d, want %d", resolved.TimeoutMinutes.Minutes(), test.want)
 			}
 		})
+	}
+}
+
+func TestBranchesIgnore(t *testing.T) {
+	for _, tt := range []struct {
+		event   Event
+		filters string
+		want    bool
+	}{
+		{Event{Name: "push", Ref: "refs/heads/main", RefName: "main"}, "[main]", false},
+		{Event{Name: "push", Ref: "refs/heads/main", RefName: "main"}, "release", true},
+		{Event{Name: "push", Ref: "refs/tags/v1", RefName: "v1"}, "[main]", false},
+		{Event{Name: "push", Ref: "refs/tags/v1", RefName: "v1"}, "[v1]\n    tags: ['v*']", true},
+		{Event{Name: "pull_request", Action: "opened", BaseRef: "releases/beta/3-alpha"}, "['releases/**-alpha']", false},
+		{Event{Name: "pull_request_target", Action: "opened", BaseRef: "main", HeadRef: "dev"}, "[dev]", true},
+		{Event{Name: "merge_group", Action: "checks_requested", BaseRef: "main"}, "[main]", false},
+		{Event{Name: "workflow_run", Action: "completed", BaseRef: "main", WorkflowName: "Build"}, "[main]\n    workflows: [Build]", false},
+	} {
+		definition, err := Parse([]byte("on:\n  " + tt.event.Name + ":\n    branches-ignore: " + tt.filters + "\n" + minimalJob))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, ok, err := Match(definition.On, tt.event); err != nil || ok != tt.want {
+			t.Errorf("%s branches-ignore %s: Match = %v, %v, %v, want %v", tt.event.Name, tt.filters, got, ok, err, tt.want)
+		}
+	}
+}
+
+func TestInvalidBranchesIgnore(t *testing.T) {
+	for _, filter := range []string{"push:\n    branches: [main]\n    branches-ignore: [dev]", "push:\n    branches-ignore: []", "push:\n    branches-ignore: [null]", "push:\n    branches-ignore: ['!main']", "issues:\n    branches-ignore: [main]"} {
+		if _, err := Parse([]byte("on:\n  " + filter + "\n" + minimalJob)); err == nil {
+			t.Errorf("accepted %s", filter)
+		}
 	}
 }

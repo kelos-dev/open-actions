@@ -1892,8 +1892,14 @@ Filtered workflows create no `WorkflowRun` or success commit status. A required
 status therefore remains pending unless it has already been reported.
 These rules follow
 [GitHub's path filtering and diff comparisons](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onpushpull_requestpull_request_targetpathspaths-ignore).
-`branches-ignore` remains unsupported and is tracked in
-[issue #116](https://github.com/kelos-dev/open-actions/issues/116).
+
+Use `branches-ignore` to skip matching branches. For example,
+`branches-ignore: [main, 'releases/**-alpha']` excludes `main` and
+`releases/beta/3-alpha`. Patterns match the pushed branch for `push`, the
+target branch for `pull_request`, `pull_request_target`, and `merge_group`,
+and the triggering workflow's branch for `workflow_run`. Supply a pattern
+or a non-empty list. To combine inclusions and exclusions, use `branches`
+with ordered `!` patterns. The same event cannot specify both filters.
 
 Push branch filters apply only to branch refs, and push tag filters apply only
 to tag refs. Defining only one filter kind excludes the other ref kind. An
@@ -2007,7 +2013,7 @@ base repository's `refs/pull/<number>/merge` ref over cloning the fork directly.
 The job token is scoped to the base repository and is not used to authenticate
 downloads of actions from the fork repository.
 
-`workflow_run` accepts `workflows`, `types`, and `branches` filters and consumes
+`workflow_run` accepts `workflows`, `types`, and `branches` or `branches-ignore` filters and consumes
 GitHub App `workflow_run` webhooks. It does not synthesize a GitHub
 `workflow_run` delivery when an Open Actions run completes.
 
