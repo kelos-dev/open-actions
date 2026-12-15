@@ -18,11 +18,11 @@ constraints. Unsupported workflows fail explicitly.
 ![Open Actions controller, artifact service, Console, and execution flow](docs/architecture.drawio.svg)
 
 The controller receives GitHub webhooks, creates `WorkflowRun` and `WorkflowJob`
-resources, schedules jobs on matching `Runner` resources, and reports status
-through a commit status for each job on push, pull request, and merge-group
-runs. Each job status links directly to the corresponding job in the Console.
-Invalid workflows receive separate validation failures linking to the run page,
-while valid sibling workflows continue independently.
+resources, and schedules jobs on matching `Runner` resources. For push, pull
+request, and merge-group runs, the controller publishes a GitHub commit status
+for each job by default. Each status links to the job in the Console. Projects
+can [report one status per workflow or disable reporting](docs/reference.md#github-commit-status-reporting).
+Valid sibling workflows continue independently when a workflow fails validation.
 Runners execute steps in Kubernetes Jobs and use the standalone artifact service
 for workflow artifact uploads, downloads, and dependency caches. The Console shows runs, jobs, and
 live logs. Each `Project` defines an execution domain and its GitHub App

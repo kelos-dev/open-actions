@@ -157,10 +157,24 @@ func (r *GitHubStatusReconciler) workflowRunsSharingGitHubStatus(ctx context.Con
 	return requests
 }
 
+func githubStatusReportingMode(run *actionsv1alpha1.WorkflowRun) actionsv1alpha1.GitHubStatusReportingMode {
+	if run.Status.Source != nil && run.Status.Source.GitHub != nil && run.Status.Source.GitHub.StatusReportingMode != "" {
+		return run.Status.Source.GitHub.StatusReportingMode
+	}
+	return actionsv1alpha1.GitHubStatusReportingJob
+}
+
 func githubStatusEnabled(run *actionsv1alpha1.WorkflowRun) bool {
-	planned := meta.FindStatusCondition(run.Status.Conditions, actionsv1alpha1.WorkflowRunConditionPlanned)
-	if run.Spec.Rerun != nil && planned != nil && planned.Status == metav1.ConditionFalse && planned.Reason == "RerunInvalid" {
+	mode := githubStatusReportingMode(run)
+	if mode == actionsv1alpha1.GitHubStatusReportingDisabled {
 		return false
+	}
+	// Workflow mode can publish pending before rerun planning fails.
+	if mode == actionsv1alpha1.GitHubStatusReportingJob && run.Spec.Rerun != nil {
+		planned := meta.FindStatusCondition(run.Status.Conditions, actionsv1alpha1.WorkflowRunConditionPlanned)
+		if planned != nil && planned.Status == metav1.ConditionFalse && planned.Reason == "RerunInvalid" {
+			return false
+		}
 	}
 	if run.Spec.Source.Type != actionsv1alpha1.SourceTypeGitHub || run.Spec.Source.GitHub == nil || run.UID == "" {
 		return false
@@ -191,7 +205,7 @@ func (r *GitHubStatusReconciler) shouldReportGitHubStatuses(ctx context.Context,
 	for index := range runs.Items {
 		candidate := &runs.Items[index]
 		candidateRoot, candidateAttempt := workflowRunLineage(candidate)
-		if candidateRoot != rootUID {
+		if candidateRoot != rootUID || githubStatusReportingMode(candidate) != githubStatusReportingMode(run) {
 			continue
 		}
 		if candidate.UID != rootUID && (candidate.Spec.Rerun == nil || candidate.Spec.Rerun.OriginalRunRef.Name != rootName) {
@@ -221,17 +235,19 @@ type githubStatusReportingState struct {
 }
 
 func (r *GitHubStatusReconciler) reconcileGitHubStatuses(ctx context.Context, run *actionsv1alpha1.WorkflowRun) error {
-	validationReport := workflowValidationCommitStatusReport(run)
-	if r.GitHub == nil || !githubStatusEnabled(run) || run.Status.WorkflowName == "" {
+	workflowMode := githubStatusReportingMode(run) == actionsv1alpha1.GitHubStatusReportingWorkflow
+	if r.GitHub == nil || !githubStatusEnabled(run) || (!workflowMode && run.Status.WorkflowName == "") {
 		return nil
 	}
 	jobs := &actionsv1alpha1.WorkflowJobList{}
-	if err := r.APIReader.List(ctx, jobs, client.InNamespace(run.Namespace), client.MatchingLabels{actionsv1alpha1.LabelWorkflowRunUID: string(run.UID)}); err != nil {
-		return fmt.Errorf("list WorkflowJobs for GitHub reporting on WorkflowRun %q: %w", run.Name, err)
+	if !workflowMode {
+		if err := r.APIReader.List(ctx, jobs, client.InNamespace(run.Namespace), client.MatchingLabels{actionsv1alpha1.LabelWorkflowRunUID: string(run.UID)}); err != nil {
+			return fmt.Errorf("list WorkflowJobs for GitHub reporting on WorkflowRun %q: %w", run.Name, err)
+		}
+		sort.Slice(jobs.Items, func(left, right int) bool {
+			return jobs.Items[left].Name < jobs.Items[right].Name
+		})
 	}
-	sort.Slice(jobs.Items, func(left, right int) bool {
-		return jobs.Items[left].Name < jobs.Items[right].Name
-	})
 	type commitStatusUpdate struct {
 		resource     string
 		job          *actionsv1alpha1.WorkflowJob
@@ -259,21 +275,31 @@ func (r *GitHubStatusReconciler) reconcileGitHubStatuses(ctx context.Context, ru
 		}
 		updates = append(updates, item)
 	}
-	if validationReport != nil && (validationReport.State == "success" || len(jobs.Items) == 0) {
-		report := *validationReport
+	var runReport *commitStatusReport
+	var current *actionsv1alpha1.GitHubCommitStatus
+	var contextName string
+	if workflowMode {
+		runReport = workflowRunCommitStatusReport(run)
+		current = run.Status.Source.GitHub.CommitStatus
+		contextName = githubWorkflowPathIdentity(run.Spec.WorkflowPath)
+	} else {
+		runReport = workflowValidationCommitStatusReport(run, len(jobs.Items))
+		current = workflowRunValidationStatus(run)
+		contextName = githubWorkflowValidationContext(run.Spec.WorkflowPath)
+	}
+	if runReport != nil {
+		report := *runReport
 		targetURL := ""
 		if r.ConsoleURL != "" {
 			targetURL = workflowRunConsoleURL(r.ConsoleURL, run)
 		}
 		request := githubclient.CreateCommitStatusRequest{
 			State: report.State, Description: report.Description,
-			Context:   githubWorkflowValidationContext(run.Spec.WorkflowPath),
-			TargetURL: targetURL,
+			Context: contextName, TargetURL: targetURL,
 		}
 		digest := commitStatusReportDigest(request)
 		item := commitStatusUpdate{resource: fmt.Sprintf("WorkflowRun %q", run.Name), request: request, report: report, reportDigest: digest}
-		current := workflowRunValidationStatus(run)
-		if current == nil && report.State == "success" {
+		if !workflowMode && current == nil && report.State == "success" {
 			validationRecovery = &item
 		} else {
 			desired = append(desired, item)
@@ -712,6 +738,7 @@ func githubStatusKeyMatches(left, right *actionsv1alpha1.WorkflowRun) bool {
 	leftSource := left.Spec.Source.GitHub
 	rightSource := right.Spec.Source.GitHub
 	return leftSource != nil && rightSource != nil &&
+		githubStatusReportingMode(left) == githubStatusReportingMode(right) &&
 		left.Namespace == right.Namespace && left.Spec.ProjectRef == right.Spec.ProjectRef &&
 		left.Labels[actionsv1alpha1.LabelProjectUID] != "" && left.Labels[actionsv1alpha1.LabelProjectUID] == right.Labels[actionsv1alpha1.LabelProjectUID] &&
 		leftSource.Repository.ID == rightSource.Repository.ID &&
@@ -782,6 +809,7 @@ func (r *GitHubStatusReconciler) warnGitHubJobStatusContextCollision(ctx context
 		candidate := &runs.Items[index]
 		candidateSource := candidate.Spec.Source.GitHub
 		if candidate.UID == run.UID || candidate.Spec.ProjectRef != run.Spec.ProjectRef || candidateSource == nil || !githubStatusEnabled(candidate) ||
+			githubStatusReportingMode(candidate) != actionsv1alpha1.GitHubStatusReportingJob ||
 			candidateSource.Repository.ID != source.Repository.ID || githubStatusRevision(candidateSource) != githubStatusRevision(source) ||
 			candidate.Spec.WorkflowPath == run.Spec.WorkflowPath || candidate.Status.WorkflowName == "" {
 			continue
@@ -847,6 +875,9 @@ func githubStatusKey(projectUID types.UID, run *actionsv1alpha1.WorkflowRun) str
 		return ""
 	}
 	key := fmt.Sprintf("%s\x00%d\x00%s\x00%s", projectUID, source.Repository.ID, githubStatusRevision(source), strings.ToLower(githubWorkflowPathIdentity(run.Spec.WorkflowPath)))
+	if githubStatusReportingMode(run) == actionsv1alpha1.GitHubStatusReportingWorkflow {
+		key += "\x00Workflow"
+	}
 	digest := sha256.Sum256([]byte(key))
 	return strings.ToLower(digestEncoding.EncodeToString(digest[:]))
 }
@@ -927,7 +958,30 @@ func workflowJobCommitStatusRequest(consoleURL string, run *actionsv1alpha1.Work
 	}
 }
 
-func workflowValidationCommitStatusReport(run *actionsv1alpha1.WorkflowRun) *commitStatusReport {
+func workflowRunCommitStatusReport(run *actionsv1alpha1.WorkflowRun) *commitStatusReport {
+	succeeded := meta.FindStatusCondition(run.Status.Conditions, actionsv1alpha1.WorkflowRunConditionSucceeded)
+	if succeeded == nil || succeeded.Status == metav1.ConditionUnknown {
+		if !run.DeletionTimestamp.IsZero() {
+			return &commitStatusReport{State: "error", Description: "Cancelled"}
+		}
+		return &commitStatusReport{State: "pending", Description: "Pending"}
+	}
+	if succeeded.Status == metav1.ConditionTrue {
+		return &commitStatusReport{State: "success", Description: "Successful"}
+	}
+	switch succeeded.Reason {
+	case "JobCancelled", "RevisionSuperseded":
+		return &commitStatusReport{State: "error", Description: "Cancelled"}
+	case "JobTimedOut":
+		return &commitStatusReport{State: "error", Description: "Timed out"}
+	case "WorkflowInvalid":
+		return &commitStatusReport{State: "failure", Description: "Workflow validation failed"}
+	default:
+		return &commitStatusReport{State: "failure", Description: "Failing"}
+	}
+}
+
+func workflowValidationCommitStatusReport(run *actionsv1alpha1.WorkflowRun, jobCount int) *commitStatusReport {
 	planned := meta.FindStatusCondition(run.Status.Conditions, actionsv1alpha1.WorkflowRunConditionPlanned)
 	if planned == nil {
 		return nil
@@ -935,7 +989,7 @@ func workflowValidationCommitStatusReport(run *actionsv1alpha1.WorkflowRun) *com
 	if planned.Status == metav1.ConditionTrue {
 		return &commitStatusReport{State: "success", Description: "Workflow validation passed"}
 	}
-	if planned.Status == metav1.ConditionFalse && planned.Reason == "WorkflowInvalid" {
+	if jobCount == 0 && planned.Status == metav1.ConditionFalse && planned.Reason == "WorkflowInvalid" {
 		return &commitStatusReport{State: "failure", Description: "Workflow validation failed"}
 	}
 	return nil
@@ -959,7 +1013,12 @@ func (r *GitHubStatusReconciler) recordGitHubCommitStatus(ctx context.Context, r
 	if run.Status.Source.GitHub == nil {
 		run.Status.Source.GitHub = &actionsv1alpha1.GitHubWorkflowRunStatus{}
 	}
-	run.Status.Source.GitHub.ValidationStatus = &actionsv1alpha1.GitHubCommitStatus{State: actionsv1alpha1.GitHubCommitStatusState(state), ReportDigest: reportDigest}
+	status := &actionsv1alpha1.GitHubCommitStatus{State: actionsv1alpha1.GitHubCommitStatusState(state), ReportDigest: reportDigest}
+	if githubStatusReportingMode(run) == actionsv1alpha1.GitHubStatusReportingWorkflow {
+		run.Status.Source.GitHub.CommitStatus = status
+	} else {
+		run.Status.Source.GitHub.ValidationStatus = status
+	}
 	return r.Status().Patch(ctx, run, client.MergeFrom(before))
 }
 

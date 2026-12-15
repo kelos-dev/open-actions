@@ -584,8 +584,17 @@ type WorkflowRunIdentityStatus struct {
 
 // GitHubWorkflowRunStatus contains GitHub observations for a WorkflowRun.
 type GitHubWorkflowRunStatus struct {
+	// StatusReportingMode is the Project reporting mode selected when the run
+	// identity was allocated. An omitted mode means Job.
+	// +optional
+	StatusReportingMode GitHubStatusReportingMode `json:"statusReportingMode,omitempty"`
+
+	// CommitStatus records the last accepted workflow report in Workflow mode.
+	// +optional
+	CommitStatus *GitHubCommitStatus `json:"commitStatus,omitempty"`
+
 	// ValidationStatus records the last GitHub report accepted for the
-	// Open Actions validation context. Job results are reported on WorkflowJobs.
+	// Open Actions validation context in Job mode.
 	// +optional
 	ValidationStatus *GitHubCommitStatus `json:"validationStatus,omitempty"`
 }
