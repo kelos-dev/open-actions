@@ -858,7 +858,7 @@ func commitStatusReportDigest(request githubclient.CreateCommitStatusRequest) st
 }
 
 func workflowJobCommitStatusReport(run *actionsv1alpha1.WorkflowRun, job *actionsv1alpha1.WorkflowJob) commitStatusReport {
-	report := commitStatusReport{State: "pending", Description: "Queued"}
+	report := commitStatusReport{State: "pending", Description: "Pending"}
 	succeeded := meta.FindStatusCondition(job.Status.Conditions, actionsv1alpha1.WorkflowJobConditionSucceeded)
 	durationPrefix := "after"
 	switch workflowJobResult(job) {
@@ -882,12 +882,9 @@ func workflowJobCommitStatusReport(run *actionsv1alpha1.WorkflowRun, job *action
 		report.State = "error"
 		report.Description = "Cancelled"
 	case "":
-		switch {
-		case !run.DeletionTimestamp.IsZero():
+		if !run.DeletionTimestamp.IsZero() {
 			report.State = "error"
 			report.Description = "Cancelled"
-		case job.Status.StartTime != nil:
-			report.Description = "In progress"
 		}
 	}
 	if report.State != "pending" && job.Status.StartTime != nil && job.Status.CompletionTime != nil {

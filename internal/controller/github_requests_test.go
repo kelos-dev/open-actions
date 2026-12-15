@@ -93,8 +93,8 @@ func TestGitHubStatusLifecycleRequestCounts(t *testing.T) {
 				}
 			}
 			t.Logf("jobs=%d: status GETs=%d, status POSTs=%d", count, requests.reads, requests.writes)
-			if requests.reads != 1 || requests.writes != 3*count {
-				t.Fatalf("status requests: GETs=%d, POSTs=%d; want 1 and %d", requests.reads, requests.writes, 3*count)
+			if requests.reads != 1 || requests.writes != 2*count {
+				t.Fatalf("status requests: GETs=%d, POSTs=%d; want 1 and %d", requests.reads, requests.writes, 2*count)
 			}
 			if err := clusterClient.Get(t.Context(), client.ObjectKeyFromObject(run), run); err != nil {
 				t.Fatal(err)
@@ -117,8 +117,7 @@ func TestGitHubStatusRecoversUnrecordedWrites(t *testing.T) {
 	if err := clusterClient.Get(t.Context(), client.ObjectKeyFromObject(build), build); err != nil {
 		t.Fatal(err)
 	}
-	start := metav1.Now()
-	build.Status.StartTime = &start
+	build.Status.Result = actionsv1alpha1.WorkflowJobResultSuccess
 	if err := clusterClient.Status().Update(t.Context(), build); err != nil {
 		t.Fatal(err)
 	}
