@@ -253,6 +253,65 @@ func TestConsoleAnonymousWorkflowConfiguration(t *testing.T) {
 	}
 }
 
+func TestNamespaceScopedInstallation(t *testing.T) {
+	chart := Chart()
+	data, err := fs.ReadFile(chart, "values.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var values map[string]any
+	if err := yaml.Unmarshal(data, &values); err != nil {
+		t.Fatal(err)
+	}
+	values["namespaceScoped"] = true
+	for _, prefix := range []string{"", "console-"} {
+		output := renderChartTemplate(t, chart, "templates/"+prefix+"rbac.yaml", values)
+		decoder := k8syaml.NewYAMLOrJSONDecoder(bytes.NewReader(output), 4096)
+		var role rbacv1.Role
+		var binding rbacv1.RoleBinding
+		if err := decoder.Decode(&role); err != nil {
+			t.Fatal(err)
+		}
+		if err := decoder.Decode(&binding); err != nil {
+			t.Fatal(err)
+		}
+		if role.Kind != "Role" || role.Namespace != "open-actions-system" || len(role.Rules) == 0 {
+			t.Fatalf("unexpected Role: %#v", role)
+		}
+		if binding.Kind != "RoleBinding" || binding.Namespace != role.Namespace ||
+			binding.RoleRef.Kind != role.Kind || binding.RoleRef.Name != role.Name ||
+			len(binding.Subjects) != 1 || binding.Subjects[0].Namespace != role.Namespace {
+			t.Fatalf("unexpected RoleBinding: %#v", binding)
+		}
+		pod := renderWorkloadPodSpec(t, chart, "templates/"+prefix+"deployment.yaml", values)
+		if pod.ServiceAccountName != binding.Subjects[0].Name || !slices.Contains(pod.Containers[0].Args, "--watch-namespace="+role.Namespace) {
+			t.Fatalf("unexpected scope for %s: %v", pod.ServiceAccountName, pod.Containers[0].Args)
+		}
+	}
+}
+
+func TestDisabledGitHubWebhook(t *testing.T) {
+	chart := Chart()
+	data, err := fs.ReadFile(chart, "values.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var values map[string]any
+	if err := yaml.Unmarshal(data, &values); err != nil {
+		t.Fatal(err)
+	}
+	values["controller"].(map[string]any)["githubWebhookEnabled"] = false
+	if service := renderChartTemplate(t, chart, "templates/service.yaml", values); len(bytes.TrimSpace(service)) != 0 {
+		t.Fatalf("unexpected webhook service: %s", service)
+	}
+	container := renderWorkloadPodSpec(t, chart, "templates/deployment.yaml", values).Containers[0]
+	if !slices.Contains(container.Args, "--webhook-bind-address=0") || slices.ContainsFunc(container.Ports, func(port corev1.ContainerPort) bool {
+		return port.Name == "webhook"
+	}) {
+		t.Fatalf("controller arguments = %v, ports = %v", container.Args, container.Ports)
+	}
+}
+
 func TestConsoleCanManageProjectValuesAcrossNamespaces(t *testing.T) {
 	chart := Chart()
 	data, err := fs.ReadFile(chart, "templates/console-rbac.yaml")
@@ -266,7 +325,7 @@ func TestConsoleCanManageProjectValuesAcrossNamespaces(t *testing.T) {
 	var output bytes.Buffer
 	if err := tmpl.Execute(&output, map[string]any{
 		"Release": map[string]any{"Namespace": "open-actions-system"},
-		"Values":  map[string]any{"console": map[string]any{"enabled": true}},
+		"Values":  map[string]any{"namespaceScoped": false, "console": map[string]any{"enabled": true}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -309,7 +368,7 @@ func TestConsoleCanWatchWorkflowRunsAndListRunners(t *testing.T) {
 	var output bytes.Buffer
 	if err := tmpl.Execute(&output, map[string]any{
 		"Release": map[string]any{"Namespace": "open-actions-system"},
-		"Values":  map[string]any{"console": map[string]any{"enabled": true}},
+		"Values":  map[string]any{"namespaceScoped": false, "console": map[string]any{"enabled": true}},
 	}); err != nil {
 		t.Fatal(err)
 	}

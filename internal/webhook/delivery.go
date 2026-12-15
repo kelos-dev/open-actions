@@ -605,10 +605,10 @@ func (r *DeliveryReconciler) cachedWorkflowRevision(ctx context.Context, project
 	})
 	key := workflowRevisionKey{
 		ProjectUID: string(project.UID), RepositoryID: delivery.Repository.ID,
-		WorkflowDirectory: project.Spec.WorkflowDirectory, Revision: revision,
+		WorkflowDirectory: project.Spec.EffectiveWorkflowDirectory(), Revision: revision,
 	}
 	return r.workflowCache.load(ctx, key, func(ctx context.Context) (workflowRevision, error) {
-		paths, err := workflowFilesAtRevision(ctx, installation, mergedRepository, delivery, project.Spec.WorkflowDirectory, revision)
+		paths, err := workflowFilesAtRevision(ctx, installation, mergedRepository, delivery, project.Spec.EffectiveWorkflowDirectory(), revision)
 		if err != nil {
 			return workflowRevision{}, err
 		}

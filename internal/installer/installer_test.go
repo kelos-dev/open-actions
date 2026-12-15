@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -57,6 +58,29 @@ func TestInstallUpgradesEmbeddedHelmChart(t *testing.T) {
 	}
 }
 
+func TestInstallInExistingNamespace(t *testing.T) {
+	var args []string
+	installer, err := New(Config{
+		Chart: fstest.MapFS{"Chart.yaml": {Data: []byte("name: open-actions\n")}},
+		Helm:  "helm", Namespace: "team-ci", ValuesFile: "values.yaml",
+		Stdout: io.Discard, Stderr: io.Discard,
+		RunCommand: func(_ context.Context, _ string, arguments []string, _, _ io.Writer) error {
+			args = arguments
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := installer.Install(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"--namespace", "team-ci", "--set", "namespaceScoped=true", "--values", "values.yaml"}
+	if len(args) < 4 || !slices.Equal(args[4:], want) {
+		t.Fatalf("Helm arguments = %v, want options %v", args, want)
+	}
+}
+
 func TestInstallReturnsCommandError(t *testing.T) {
 	commandError := errors.New("command failed")
 	installer, err := New(Config{
@@ -84,6 +108,7 @@ func TestNewRequiresConfiguration(t *testing.T) {
 	}{
 		{name: "chart", change: func(config *Config) { config.Chart = nil }, want: "Helm chart is required"},
 		{name: "helm", change: func(config *Config) { config.Helm = "" }, want: "Helm command is required"},
+		{name: "namespace", change: func(config *Config) { config.Namespace = "bad/name" }, want: `invalid namespace "bad/name"`},
 		{name: "stdout", change: func(config *Config) { config.Stdout = nil }, want: "stdout is required"},
 		{name: "stderr", change: func(config *Config) { config.Stderr = nil }, want: "stderr is required"},
 		{name: "runner", change: func(config *Config) { config.RunCommand = nil }, want: "command runner is required"},

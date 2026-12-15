@@ -100,6 +100,17 @@ func TestProjectForInstallationUsesConfiguredOwner(t *testing.T) {
 	if selected.Namespace != owner.Namespace || selected.Name != owner.Name || string(webhookSecret) != "secret" {
 		t.Fatalf("selected project = %s/%s", selected.Namespace, selected.Name)
 	}
+	duplicate.Status.Conditions[0].Status = metav1.ConditionTrue
+	handler.APIReader = fake.NewClientBuilder().WithScheme(scheme).WithObjects(owner, duplicate, secret).Build()
+	handler.Namespace = owner.Namespace
+	selected, _, err = handler.projectForInstallation(t.Context(), 42)
+	if err != nil || selected.Namespace != owner.Namespace {
+		t.Fatalf("namespace-scoped installation lookup = %v, %v", selected, err)
+	}
+	handler.Namespace = "other"
+	if _, _, err := handler.projectForInstallation(t.Context(), 42); err == nil {
+		t.Fatal("matched a Project outside the watched namespace")
+	}
 }
 
 func TestNormalizePullRequestRevisions(t *testing.T) {

@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 type CommandFunc func(context.Context, string, []string, io.Writer, io.Writer) error
@@ -16,6 +18,7 @@ type Config struct {
 	Chart      fs.FS
 	Helm       string
 	ValuesFile string
+	Namespace  string
 	Stdout     io.Writer
 	Stderr     io.Writer
 	RunCommand CommandFunc
@@ -25,6 +28,7 @@ type Installer struct {
 	chart      fs.FS
 	helm       string
 	valuesFile string
+	namespace  string
 	stdout     io.Writer
 	stderr     io.Writer
 	runCommand CommandFunc
@@ -36,6 +40,9 @@ func New(config Config) (*Installer, error) {
 	}
 	if config.Helm == "" {
 		return nil, fmt.Errorf("Helm command is required")
+	}
+	if config.Namespace != "" && len(validation.IsDNS1123Label(config.Namespace)) != 0 {
+		return nil, fmt.Errorf("invalid namespace %q", config.Namespace)
 	}
 	if config.Stdout == nil {
 		return nil, fmt.Errorf("stdout is required")
@@ -50,6 +57,7 @@ func New(config Config) (*Installer, error) {
 		chart:      config.Chart,
 		helm:       config.Helm,
 		valuesFile: config.ValuesFile,
+		namespace:  config.Namespace,
 		stdout:     config.Stdout,
 		stderr:     config.Stderr,
 		runCommand: config.RunCommand,
@@ -66,9 +74,11 @@ func (i *Installer) Install(ctx context.Context) error {
 	if err := writeFiles(i.chart, directory); err != nil {
 		return err
 	}
-	arguments := []string{
-		"upgrade", "--install", "open-actions", directory,
-		"--namespace", "open-actions-system", "--create-namespace",
+	arguments := []string{"upgrade", "--install", "open-actions", directory}
+	if i.namespace == "" {
+		arguments = append(arguments, "--namespace", "open-actions-system", "--create-namespace")
+	} else {
+		arguments = append(arguments, "--namespace", i.namespace, "--set", "namespaceScoped=true")
 	}
 	if i.valuesFile != "" {
 		arguments = append(arguments, "--values", i.valuesFile)

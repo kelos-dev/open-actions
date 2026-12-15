@@ -24,7 +24,7 @@ CONTROLLER_GEN := go run sigs.k8s.io/controller-tools/cmd/controller-gen@$(CONTR
 HELM_VERSION ?= v3.20.1
 HELM := go run helm.sh/helm/v3/cmd/helm@$(HELM_VERSION)
 CHART_DIR := internal/manifests/charts/open-actions
-CHART_CRD_DIR := $(CHART_DIR)/templates/crds
+CHART_CRD_DIR := $(CHART_DIR)/files/crds
 CHART_REGISTRY ?= oci://ghcr.io/kelos-dev/charts
 RELEASE_PLATFORMS ?= linux/amd64 linux/arm64 darwin/amd64 darwin/arm64
 
@@ -57,7 +57,16 @@ verify:
 	$(MAKE) manifests
 	git diff --exit-code -- api/v1alpha1/zz_generated.deepcopy.go $(CHART_CRD_DIR)
 	$(HELM) lint $(CHART_DIR)
-	$(HELM) template open-actions $(CHART_DIR) --namespace open-actions-system >/dev/null
+	@set -e; \
+		rendered=$$(mktemp); \
+		trap 'rm -f "$$rendered"' EXIT; \
+		$(HELM) template open-actions $(CHART_DIR) --namespace open-actions-system >"$$rendered"; \
+		test "$$(grep -c '^kind: CustomResourceDefinition$$' "$$rendered")" -eq 5; \
+		$(HELM) template open-actions $(CHART_DIR) --namespace team-ci --values config/namespace-scoped.yaml >"$$rendered"; \
+		if grep -E '^kind: (ClusterRole|ClusterRoleBinding|CustomResourceDefinition|Namespace)$$|^  name: open-actions-webhook$$' "$$rendered"; then \
+			echo "Unexpected resource in namespace-scoped installation" >&2; \
+			exit 1; \
+		fi
 	$(HELM) template open-actions $(CHART_DIR) --namespace open-actions-system --values config/e2e/values.yaml >/dev/null
 	$(HELM) template open-actions $(CHART_DIR) --namespace open-actions-system --set-string controller.resources.requests.cpu=125m --set-string artifacts.resources.limits.memory=512Mi --set-string console.resources.limits.cpu=2 >/dev/null
 	@if $(HELM) template open-actions $(CHART_DIR) --namespace open-actions-system --set console.resources.limits.cpu=2 >/dev/null 2>&1; then \

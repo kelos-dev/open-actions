@@ -39,6 +39,13 @@ func TestRunInstallHelp(t *testing.T) {
 	}
 }
 
+func TestRunInstallRejectsEmptyNamespace(t *testing.T) {
+	err := run(t.Context(), []string{"install", "--namespace="}, &bytes.Buffer{}, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "--namespace requires a namespace name") {
+		t.Fatalf("run() error = %v", err)
+	}
+}
+
 func TestRunInstallRejectsArguments(t *testing.T) {
 	err := run(context.Background(), []string{"install", "extra"}, &bytes.Buffer{}, &bytes.Buffer{})
 	if err == nil || err.Error() != "open-actions install does not accept arguments" {

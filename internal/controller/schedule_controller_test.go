@@ -119,7 +119,6 @@ func TestScheduleReconcilerCreatesOneRunPerDueMinute(t *testing.T) {
 	project := &actionsv1alpha1.Project{
 		ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: "default", UID: "project-uid", Generation: 1},
 		Spec: actionsv1alpha1.ProjectSpec{
-			WorkflowDirectory: ".open-actions/workflows",
 			Source: actionsv1alpha1.ProjectSource{Type: actionsv1alpha1.SourceTypeGitHub, GitHub: &actionsv1alpha1.GitHubAppConfiguration{
 				AppID: 7, InstallationID: 42,
 				PrivateKeySecretRef: corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "github"}, Key: "private-key"},

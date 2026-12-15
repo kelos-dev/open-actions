@@ -30,6 +30,8 @@ func TestRunManagerRejectsInvalidEndpointURLs(t *testing.T) {
 		{name: "Console URL", arguments: []string{"--console-url=https://actions.example/open-actions"}, want: "Console URL must not include a path"},
 		{name: "negative WorkflowRun TTL", arguments: []string{"--workflow-run-ttl-seconds-after-finished=-1"}, want: "must be an integer between"},
 		{name: "excessive WorkflowRun TTL", arguments: []string{"--workflow-run-ttl-seconds-after-finished=2147483648"}, want: "must be an integer between"},
+		{name: "empty watch namespace", arguments: []string{"--watch-namespace="}, want: "invalid namespace"},
+		{name: "invalid watch namespace", arguments: []string{"--watch-namespace=bad/name"}, want: "invalid namespace"},
 		{name: "zero workers", arguments: []string{"--workers=0"}, want: "--workers must be positive"},
 		{name: "short maximum job timeout", arguments: []string{"--max-job-timeout=59s"}, want: "max job timeout must be a positive whole number of minutes"},
 		{name: "fractional maximum job timeout", arguments: []string{"--max-job-timeout=90s"}, want: "max job timeout must be a positive whole number of minutes"},
@@ -82,7 +84,13 @@ func TestNormalizeActionCloneBaseURL(t *testing.T) {
 }
 
 func TestControllerCacheOptions(t *testing.T) {
-	options := controllerCacheOptions()
+	if options := controllerCacheOptions(""); options.DefaultNamespaces != nil {
+		t.Fatalf("default cache namespace filter = %v", options.DefaultNamespaces)
+	}
+	options := controllerCacheOptions("team-ci")
+	if _, ok := options.DefaultNamespaces["team-ci"]; !ok || len(options.DefaultNamespaces) != 1 {
+		t.Fatalf("cache namespaces = %v", options.DefaultNamespaces)
+	}
 	if !options.ReaderFailOnMissingInformer {
 		t.Fatal("cache permits reads to create undeclared informers")
 	}

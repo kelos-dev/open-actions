@@ -1,4 +1,7 @@
+namespaceScoped: false
+
 controller:
+  githubWebhookEnabled: true
   replicas: 1
   image:
     repository: ghcr.io/kelos-dev/open-actions-controller

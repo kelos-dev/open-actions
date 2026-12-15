@@ -19,6 +19,7 @@ import (
 	"github.com/kelos-dev/open-actions/internal/endpointurl"
 	githubclient "github.com/kelos-dev/open-actions/internal/github"
 	"github.com/kelos-dev/open-actions/internal/gitrepository"
+	"github.com/kelos-dev/open-actions/internal/kubescope"
 	actionmetrics "github.com/kelos-dev/open-actions/internal/metrics"
 	githubwebhook "github.com/kelos-dev/open-actions/internal/webhook"
 	batchv1 "k8s.io/api/batch/v1"
@@ -85,11 +86,12 @@ func runManager(arguments []string) error {
 	flags := flag.NewFlagSet("open-actions-controller", flag.ContinueOnError)
 	metricsAddress := flags.String("metrics-bind-address", ":8082", "Address used by the metrics endpoint")
 	healthAddress := flags.String("health-probe-bind-address", ":8081", "Address used by health probes")
-	webhookAddress := flags.String("webhook-bind-address", ":8080", "Address used by the GitHub webhook endpoint")
+	webhookAddress := flags.String("webhook-bind-address", ":8080", "Address used by the GitHub webhook endpoint (0 disables GitHub webhooks)")
 	cacheEnabled := flags.Bool("cache-enabled", true, "Enable workflow cache credentials when the artifact service is configured")
 	artifactServiceURL := flags.String("artifact-service-url", "", "Artifact service origin exposed to workflow jobs; omit to disable artifacts")
 	artifactSigningKeyFile := flags.String("artifact-signing-key-file", "", "File containing the artifact credential signing key; required with artifact-service-url")
 	artifactMaxRetentionDays := flags.Int("artifact-max-retention-days", 30, "Maximum artifact retention in days")
+	watchNamespace := kubescope.WatchNamespaceFlag(flags)
 	githubAPIURL := flags.String("github-api-url", "https://api.github.com/", "Base URL for the GitHub API")
 	githubServerURL := flags.String("github-server-url", "https://github.com", "GitHub web-server URL exposed to workflows")
 	actionCloneBaseURL := flags.String("action-clone-base-url", "", "Base URL used to clone external action repositories; defaults to the GitHub server URL")
@@ -182,14 +184,15 @@ func runManager(arguments []string) error {
 	controllerManager, err := ctrl.NewManager(configuration, ctrl.Options{
 		Controller: config.Controller{MaxConcurrentReconciles: *workers},
 		Scheme:     scheme,
-		Cache:      controllerCacheOptions(),
+		Cache:      controllerCacheOptions(*watchNamespace),
 		Client: client.Options{Cache: &client.CacheOptions{
 			DisableFor: []client.Object{&corev1.Secret{}},
 		}},
-		Metrics:                metricsserver.Options{BindAddress: *metricsAddress},
-		HealthProbeBindAddress: *healthAddress,
-		LeaderElection:         *leaderElection,
-		LeaderElectionID:       "open-actions.actions.kelos.dev",
+		Metrics:                 metricsserver.Options{BindAddress: *metricsAddress},
+		HealthProbeBindAddress:  *healthAddress,
+		LeaderElection:          *leaderElection,
+		LeaderElectionID:        "open-actions.actions.kelos.dev",
+		LeaderElectionNamespace: *watchNamespace,
 	})
 	if err != nil {
 		return fmt.Errorf("create controller manager: %w", err)
@@ -198,9 +201,12 @@ func runManager(arguments []string) error {
 	if err != nil {
 		return fmt.Errorf("register duration metrics: %w", err)
 	}
+	webhookDisabled := *webhookAddress == "0"
 	if err := (&controller.ProjectReconciler{
-		Client: controllerManager.GetClient(), APIReader: controllerManager.GetAPIReader(),
-		Recorder: controllerManager.GetEventRecorder("project-controller"),
+		WebhookDisabled: webhookDisabled,
+		Client:          controllerManager.GetClient(),
+		APIReader:       controllerManager.GetAPIReader(),
+		Recorder:        controllerManager.GetEventRecorder("project-controller"),
 	}).SetupWithManager(controllerManager); err != nil {
 		return fmt.Errorf("configure Project controller: %w", err)
 	}
@@ -254,51 +260,59 @@ func runManager(arguments []string) error {
 	}).SetupWithManager(controllerManager); err != nil {
 		return fmt.Errorf("configure RunnerSet controller: %w", err)
 	}
-	if err := (&githubwebhook.DeliveryReconciler{
-		Client:                             controllerManager.GetClient(),
-		APIReader:                          controllerManager.GetAPIReader(),
-		GitHub:                             github,
-		GitRepository:                      gitRepository,
-		Logger:                             logger,
-		WorkflowRunTTLSecondsAfterFinished: workflowRunTTLSecondsAfterFinished,
-		Metrics:                            durationMetrics,
-	}).SetupWithManager(controllerManager); err != nil {
-		return fmt.Errorf("configure webhook delivery controller: %w", err)
-	}
-	handler := &githubwebhook.GitHubHandler{
-		Client:    controllerManager.GetClient(),
-		APIReader: controllerManager.GetAPIReader(),
-		Logger:    logger,
-		Metrics:   durationMetrics,
-	}
-	webhookRunnable := &webhookServer{server: &http.Server{
-		Addr:              *webhookAddress,
-		Handler:           http.TimeoutHandler(handler, 25*time.Second, "webhook processing timed out"),
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      30 * time.Second,
-		IdleTimeout:       60 * time.Second,
-	}, logger: logger}
-	if err := controllerManager.Add(webhookRunnable); err != nil {
-		return fmt.Errorf("register webhook server: %w", err)
+	if webhookDisabled {
+		if err := controllerManager.AddReadyzCheck("ready", healthz.Ping); err != nil {
+			return err
+		}
+	} else {
+		if err := (&githubwebhook.DeliveryReconciler{
+			Client:                             controllerManager.GetClient(),
+			APIReader:                          controllerManager.GetAPIReader(),
+			GitHub:                             github,
+			GitRepository:                      gitRepository,
+			Logger:                             logger,
+			WorkflowRunTTLSecondsAfterFinished: workflowRunTTLSecondsAfterFinished,
+			Metrics:                            durationMetrics,
+		}).SetupWithManager(controllerManager); err != nil {
+			return fmt.Errorf("configure webhook delivery controller: %w", err)
+		}
+		handler := &githubwebhook.GitHubHandler{
+			Namespace: *watchNamespace,
+			Client:    controllerManager.GetClient(),
+			APIReader: controllerManager.GetAPIReader(),
+			Logger:    logger,
+			Metrics:   durationMetrics,
+		}
+		webhookRunnable := &webhookServer{server: &http.Server{
+			Addr:              *webhookAddress,
+			Handler:           http.TimeoutHandler(handler, 25*time.Second, "webhook processing timed out"),
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       30 * time.Second,
+			WriteTimeout:      30 * time.Second,
+			IdleTimeout:       60 * time.Second,
+		}, logger: logger}
+		if err := controllerManager.Add(webhookRunnable); err != nil {
+			return fmt.Errorf("register webhook server: %w", err)
+		}
+		if err := controllerManager.AddReadyzCheck("webhook", webhookRunnable.Readiness); err != nil {
+			return err
+		}
 	}
 	if err := controllerManager.AddHealthzCheck("healthz", healthz.Ping); err != nil {
-		return err
-	}
-	if err := controllerManager.AddReadyzCheck("webhook", webhookRunnable.Readiness); err != nil {
 		return err
 	}
 	logger.Info("starting Open Actions controller")
 	return controllerManager.Start(ctrl.SetupSignalHandler())
 }
 
-func controllerCacheOptions() cache.Options {
+func controllerCacheOptions(namespace string) cache.Options {
 	managedJob, err := labels.NewRequirement(actionsv1alpha1.LabelWorkflowJobUID, selection.Exists, nil)
 	if err != nil {
 		panic(err)
 	}
 	return cache.Options{
 		ReaderFailOnMissingInformer: true,
+		DefaultNamespaces:           kubescope.CacheNamespaces(namespace),
 		DefaultTransform:            cache.TransformStripManagedFields(),
 		ByObject: map[client.Object]cache.ByObject{
 			&batchv1.Job{}: {Label: labels.NewSelector().Add(*managedJob)},

@@ -6,9 +6,16 @@ Install or upgrade Open Actions with custom values:
 open-actions install --values values.yaml
 ```
 
-The chart installs the controller, artifact service, Console, and the Open Actions CRDs.
+By default the chart installs the controller, artifact service, Console, and the Open Actions CRDs.
 CRDs carry the `helm.sh/resource-policy: keep` annotation so uninstalling the
 release does not delete Open Actions resources.
+
+Set `namespaceScoped=true` to use an existing release namespace with
+platform-managed CRDs. The chart then omits CRDs, uses Roles and RoleBindings,
+and scopes the controller and Console to that namespace. The CLI enables
+this mode with `open-actions install --namespace NAME`. See the
+[single-namespace installation guide](../../../../README.md#install-in-one-existing-namespace)
+for minimal schemas and operation without GitHub webhooks.
 
 The default Console URL supports access through `kubectl port-forward
 service/open-actions-console 8080:80 --namespace open-actions-system`. Set
@@ -18,11 +25,11 @@ workflow file snapshots, and runner Pod logs without authentication, so expose
 it only to the intended audience. The chart creates
 and preserves an administrator token in the `open-actions-console-auth` Secret.
 Retrieve the `token` key and enter it on the Console login page to manage
-Project secrets and variables across all namespaces and initiate manual
+Project secrets and variables across watched namespaces and initiate manual
 workflow runs.
 The Console uses its own Deployment and ServiceAccount with read access to
 workflow resources, create access to WorkflowRuns, and get, create, and update
-access to Secrets and ConfigMaps across all namespaces. It can read Secrets so it
+access to Secrets and ConfigMaps across watched namespaces. It can read Secrets so it
 can use each selected Project's GitHub App private key to resolve repository
 identity before creating a manual run. Set
 `console.enabled=false` to omit the Console. Set `console.secretName` to mount
@@ -136,6 +143,8 @@ controller:
 
 | Value | Default | Description |
 | --- | --- | --- |
+| `namespaceScoped` | `false` | Use only the release namespace and externally managed CRDs |
+| `controller.githubWebhookEnabled` | `true` | Run the GitHub webhook listener and delivery controller and create the webhook Service |
 | `controller.replicas` | `1` | Controller replica count |
 | `controller.image.repository` | `ghcr.io/kelos-dev/open-actions-controller` | Controller image repository |
 | `controller.image.tag` | `latest` | Controller image tag |

@@ -69,6 +69,17 @@ func TestProjectConfiguredConditionDescribesLocalValidation(t *testing.T) {
 	if configured == nil || configured.Status != metav1.ConditionTrue || configured.Reason != "ConfigurationValid" {
 		t.Fatalf("configured condition = %#v", configured)
 	}
+	t.Run("webhook secret is only required when listening", func(t *testing.T) {
+		withoutWebhook := project.DeepCopy()
+		withoutWebhook.Spec.Source.GitHub.WebhookSecretRef = corev1.SecretKeySelector{}
+		if reason, err := reconciler.validate(t.Context(), withoutWebhook); err == nil || reason != "CredentialsUnavailable" {
+			t.Fatalf("enabled webhook validation = %q, %v", reason, err)
+		}
+		disabled := &ProjectReconciler{APIReader: clusterClient, WebhookDisabled: true}
+		if reason, err := disabled.validate(t.Context(), withoutWebhook); err != nil {
+			t.Fatalf("disabled webhook validation = %q, %v", reason, err)
+		}
+	})
 	workflowSecrets.Data["invalid-name"] = []byte("invalid")
 	if err := clusterClient.Update(context.Background(), workflowSecrets); err != nil {
 		t.Fatal(err)
@@ -88,6 +99,27 @@ func TestProjectConfiguredConditionDescribesLocalValidation(t *testing.T) {
 	reason, err = reconciler.validate(context.Background(), project)
 	if reason != "ProjectValuesUnavailable" || err == nil || !strings.Contains(err.Error(), `ConfigMap "workflow-variables" key "invalid-name"`) {
 		t.Fatalf("validate() = reason %q, error %v", reason, err)
+	}
+}
+
+func TestProjectWithMissingSourceIsUnconfigured(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := actionsv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	project := &actionsv1alpha1.Project{ObjectMeta: metav1.ObjectMeta{Name: "missing-source", Namespace: "team-ci"}}
+	clusterClient := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(project).WithObjects(project).Build()
+	reconciler := &ProjectReconciler{Client: clusterClient, APIReader: clusterClient}
+	key := types.NamespacedName{Namespace: project.Namespace, Name: project.Name}
+	if _, err := reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatal(err)
+	}
+	if err := clusterClient.Get(t.Context(), key, project); err != nil {
+		t.Fatal(err)
+	}
+	configured := meta.FindStatusCondition(project.Status.Conditions, actionsv1alpha1.ProjectConditionConfigured)
+	if configured == nil || configured.Status != metav1.ConditionFalse || configured.Reason != "InvalidSource" {
+		t.Fatalf("configured condition = %#v", configured)
 	}
 }
 
@@ -150,7 +182,12 @@ func TestEarlierProjectOwnsInstallationAcrossNamespaces(t *testing.T) {
 			GitHub: &actionsv1alpha1.GitHubAppConfiguration{AppID: 2, InstallationID: 3},
 		}},
 	}
-	reconciler := &ProjectReconciler{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(project, other).Build()}
+	invalid := project.DeepCopy()
+	invalid.Name = "missing-app-id"
+	invalid.UID = "invalid"
+	invalid.CreationTimestamp = metav1.NewTime(time.Unix(50, 0))
+	invalid.Spec.Source.GitHub.AppID = 0
+	reconciler := &ProjectReconciler{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(invalid, project, other).Build()}
 
 	owner, err := reconciler.installationOwner(context.Background(), other)
 	if err != nil {

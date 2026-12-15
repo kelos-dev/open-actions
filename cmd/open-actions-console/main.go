@@ -17,6 +17,7 @@ import (
 	"github.com/kelos-dev/open-actions/internal/console"
 	githubclient "github.com/kelos-dev/open-actions/internal/github"
 	"github.com/kelos-dev/open-actions/internal/joblog"
+	"github.com/kelos-dev/open-actions/internal/kubescope"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -35,6 +36,7 @@ func main() {
 func runConsole(ctx context.Context, arguments []string) error {
 	flags := flag.NewFlagSet("open-actions-console", flag.ContinueOnError)
 	bindAddress := flags.String("bind-address", ":8080", "Address used by the Console HTTP server")
+	watchNamespace := kubescope.WatchNamespaceFlag(flags)
 	githubAPIURL := flags.String("github-api-url", "https://api.github.com/", "Base URL for the GitHub API")
 	tokenFile := flags.String("token-file", "", "File containing the Console administrator token")
 	allowAnonymousWorkflowRuns := flags.Bool("allow-anonymous-workflow-runs", false, "Allow unauthenticated visitors to manually dispatch and rerun workflows")
@@ -98,6 +100,9 @@ func runConsole(ctx context.Context, arguments []string) error {
 	if err != nil {
 		return fmt.Errorf("create Kubernetes client: %w", err)
 	}
+	if *watchNamespace != "" {
+		kubernetesClient = client.NewNamespacedClient(kubernetesClient, *watchNamespace)
+	}
 	clientset, err := kubernetes.NewForConfig(configuration)
 	if err != nil {
 		return fmt.Errorf("create Kubernetes clientset: %w", err)
@@ -106,6 +111,7 @@ func runConsole(ctx context.Context, arguments []string) error {
 	workflowRunCache, err := ctrlcache.New(configuration, ctrlcache.Options{
 		Scheme:                      scheme,
 		ReaderFailOnMissingInformer: true,
+		DefaultNamespaces:           kubescope.CacheNamespaces(*watchNamespace),
 		ByObject: map[client.Object]ctrlcache.ByObject{
 			&actionsv1alpha1.WorkflowRun{}: {Transform: console.WorkflowRunCacheTransform, SyncPeriod: &noResync},
 		},

@@ -30,6 +30,7 @@ func TestProjectFailureEmitsWarningEventOnce(t *testing.T) {
 		Spec: actionsv1alpha1.ProjectSpec{Source: actionsv1alpha1.ProjectSource{
 			Type: actionsv1alpha1.SourceTypeGitHub,
 			GitHub: &actionsv1alpha1.GitHubAppConfiguration{
+				AppID:               1,
 				InstallationID:      1,
 				PrivateKeySecretRef: corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "github"}, Key: "private-key"},
 			},

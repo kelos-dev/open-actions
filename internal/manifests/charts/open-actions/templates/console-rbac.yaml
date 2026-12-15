@@ -1,8 +1,11 @@
 {{- if .Values.console.enabled }}
 apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
+kind: {{ if not .Values.namespaceScoped }}Cluster{{ end }}Role
 metadata:
   name: open-actions-console
+  {{- if .Values.namespaceScoped }}
+  namespace: {{ .Release.Namespace }}
+  {{- end }}
 rules:
   - apiGroups: [actions.kelos.dev]
     resources: [projects, workflowjobs]
@@ -24,12 +27,15 @@ rules:
     verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
+kind: {{ if not .Values.namespaceScoped }}Cluster{{ end }}RoleBinding
 metadata:
   name: open-actions-console
+  {{- if .Values.namespaceScoped }}
+  namespace: {{ .Release.Namespace }}
+  {{- end }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
+  kind: {{ if not .Values.namespaceScoped }}Cluster{{ end }}Role
   name: open-actions-console
 subjects:
   - kind: ServiceAccount

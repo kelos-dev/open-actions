@@ -115,6 +115,18 @@ func TestRunnerSetDefaultsToOneRunner(t *testing.T) {
 	}
 }
 
+func TestRunnerSetRejectsNegativeReplicas(t *testing.T) {
+	set := &actionsv1alpha1.RunnerSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "linux", Namespace: "team-ci"},
+		Spec:       actionsv1alpha1.RunnerSetSpec{Replicas: new(int32(-1))},
+	}
+	reconciler := runnerSetTestReconciler(runnerSetTestClient(runnerSetTestScheme(t), set))
+	_, err := reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(set)})
+	if err == nil || err.Error() != `RunnerSet "linux" requires non-negative replicas` {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+}
+
 func TestDeletingRunnerSetDoesNotCreateRunners(t *testing.T) {
 	scheme := runnerSetTestScheme(t)
 	deletionTime := metav1.Now()

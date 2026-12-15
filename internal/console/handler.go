@@ -788,14 +788,11 @@ func (h *Handler) projectDetails(writer http.ResponseWriter, request *http.Reque
 		Name: project.Name, Namespace: project.Namespace, Status: status, StatusClass: statusClass, StatusMessage: statusMessage,
 		SecretsURL:        "/projects/" + url.PathEscape(project.Namespace) + "/" + url.PathEscape(project.Name) + "/secrets",
 		VariablesURL:      "/projects/" + url.PathEscape(project.Namespace) + "/" + url.PathEscape(project.Name) + "/variables",
-		WorkflowDirectory: project.Spec.WorkflowDirectory,
+		WorkflowDirectory: project.Spec.EffectiveWorkflowDirectory(),
 		CanManageValues:   h.authenticated(request),
 	}
 	if project.Spec.Source.GitHub != nil {
 		data.Installation = project.Spec.Source.GitHub.InstallationID
-	}
-	if data.WorkflowDirectory == "" {
-		data.WorkflowDirectory = ".open-actions/workflows"
 	}
 	if data.CanManageValues {
 		data.CSRFToken = h.csrfToken
