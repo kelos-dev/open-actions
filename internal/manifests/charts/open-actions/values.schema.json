@@ -27,6 +27,8 @@
     "controller": {
       "type": "object",
       "additionalProperties": false,
+      "if": {"properties": {"githubWebhookEnabled": {"const": false}}},
+      "then": {"properties": {"oidc": {"properties": {"issuer": {"const": ""}}}}},
       "required": ["githubWebhookEnabled", "replicas", "image", "githubAPIURL", "githubServerURL", "actionCloneBaseURL", "maxJobTimeout", "workers", "workflowRunTTLSecondsAfterFinished", "resources"],
       "properties": {
         "replicas": {"type": "integer", "minimum": 1, "maximum": 100},
@@ -46,6 +48,20 @@
         "githubWebhookEnabled": {"type": "boolean"},
         "githubAPIURL": {"type": "string", "minLength": 1, "maxLength": 2048},
         "githubServerURL": {"type": "string", "minLength": 1, "maxLength": 2048},
+        "oidc": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["issuer", "signingKeySecretName", "audiences"],
+          "properties": {
+            "issuer": {"type": "string", "pattern": "^$|^https://[^/?#@]+/?$"},
+            "signingKeySecretName": {"type": "string", "maxLength": 253, "pattern": "^$|^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?([.][a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$"},
+            "audiences": {"type": "array", "items": {"type": "string", "maxLength": 1024, "pattern": "^[^ ]+$"}}
+          },
+          "oneOf": [
+            {"properties": {"issuer": {"const": ""}, "signingKeySecretName": {"const": ""}, "audiences": {"maxItems": 0}}},
+            {"properties": {"issuer": {"minLength": 1}, "signingKeySecretName": {"minLength": 1}, "audiences": {"minItems": 1}}}
+          ]
+        },
         "actionCloneBaseURL": {"type": "string", "maxLength": 2048},
         "workers": {"type": "integer", "minimum": 1, "maximum": 2147483647},
         "maxJobTimeout": {"type": "string", "minLength": 2, "maxLength": 32, "pattern": "^([1-9][0-9]*h([0-9]+m)?|(0h)?[1-9][0-9]*m)$"},

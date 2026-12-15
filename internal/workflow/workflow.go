@@ -87,6 +87,7 @@ var permissionNames = []string{
 	"actions",
 	"checks",
 	"contents",
+	"id-token",
 	"issues",
 	"packages",
 	"pull-requests",
@@ -102,7 +103,9 @@ func (p *Permissions) UnmarshalYAML(node *yaml.Node) error {
 		level := strings.TrimSuffix(node.Value, "-all")
 		*p = make(Permissions, len(permissionNames))
 		for _, name := range permissionNames {
-			(*p)[name] = level
+			if name != "id-token" || level == "write" {
+				(*p)[name] = level
+			}
 		}
 		return nil
 	case yaml.MappingNode:
@@ -116,6 +119,9 @@ func (p *Permissions) UnmarshalYAML(node *yaml.Node) error {
 				return fmt.Errorf("permissions contains unsupported permission %q", name)
 			}
 			value := node.Content[index+1]
+			if name == "id-token" && value.Value != "write" && value.Value != "none" {
+				return fmt.Errorf("permission %q must be write or none", name)
+			}
 			if value.Kind != yaml.ScalarNode || value.Tag != "!!str" || (value.Value != "read" && value.Value != "write" && value.Value != "none") {
 				return fmt.Errorf("permission %q must be read, write, or none", name)
 			}

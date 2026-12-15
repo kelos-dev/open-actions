@@ -112,6 +112,7 @@ type RunnerReconciler struct {
 	ArtifactResultsURL       string
 	ArtifactMaxRetentionDays int
 	ArtifactTokens           *artifact.TokenCodec
+	OIDC                     *OIDCIssuer
 	Metrics                  actionmetrics.DurationRecorder
 }
 
@@ -592,6 +593,9 @@ func (r *RunnerReconciler) executeWorkflowJob(ctx context.Context, runnerObject 
 	if err != nil {
 		return true, r.failAssignedWorkflowJob(ctx, workflowJob, "PlanUnavailable", fmt.Sprintf("Job plan ConfigMap %q is invalid: %v", plan.Name, err))
 	}
+	if decodedPlan.IDTokenWrite && r.OIDC == nil {
+		return true, r.failAssignedWorkflowJob(ctx, workflowJob, "OIDCUnavailable", fmt.Sprintf("WorkflowJob %q requires id-token: write but the controller has no OIDC issuer", workflowJob.Name))
+	}
 	if err := r.validateEventSnapshot(ctx, run); err != nil {
 		return false, err
 	}
@@ -681,7 +685,7 @@ func (r *RunnerReconciler) executeWorkflowJob(ctx context.Context, runnerObject 
 		if rootRunUID == "" {
 			rootRunUID = string(run.UID)
 		}
-		artifactToken, err = r.ArtifactTokens.NewRuntimeToken(time.Now(), r.artifactTokenLifetime(workflowJob, startupDeadline), artifact.TokenClaims{
+		artifactToken, err = r.ArtifactTokens.NewRuntimeToken(time.Now(), r.jobCredentialLifetime(workflowJob, startupDeadline), artifact.TokenClaims{
 			Scope: artifact.Scope{
 				ProjectUID: string(project.UID), RepositoryID: githubSource.Repository.ID,
 				RootRunUID: rootRunUID, RunUID: string(run.UID), Attempt: attempt,
@@ -717,13 +721,31 @@ func (r *RunnerReconciler) executeWorkflowJob(ctx context.Context, runnerObject 
 			return false, fmt.Errorf("configure log archive for WorkflowJob %q: %w", workflowJob.Name, err)
 		}
 	}
-	if err := r.ensureAuthSecret(ctx, workflowJob, jobInstallation.Token(), actionToken, artifactToken); err != nil {
+	var oidcToken string
+	if decodedPlan.IDTokenWrite {
+		oidcToken, err = r.OIDC.requestToken(workflowJob, plan, time.Now().Add(r.jobCredentialLifetime(workflowJob, startupDeadline)))
+		if err != nil {
+			revokeInstallations()
+			return false, fmt.Errorf("create OIDC credential for WorkflowJob %q: %w", workflowJob.Name, err)
+		}
+	}
+	if err := r.ensureAuthSecret(ctx, workflowJob, jobInstallation.Token(), actionToken, artifactToken, oidcToken); err != nil {
 		revokeInstallations()
 		return false, err
 	}
 	nativeJob, err := r.buildJob(workflowJob, run, project, runnerObject, startupDeadline)
 	if err != nil {
 		return false, errors.Join(err, r.cleanupAuthSecret(ctx, workflowJob))
+	}
+	if decodedPlan.IDTokenWrite {
+		container := &nativeJob.Spec.Template.Spec.Containers[0]
+		container.Env = setEnvironmentVariables(container.Env,
+			corev1.EnvVar{Name: runner.OIDCURLVar, Value: r.OIDC.origin + oidcTokenPath},
+			corev1.EnvVar{Name: runner.OIDCTokenVar, ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: childName(workflowJob.Name, "auth")},
+				Key:                  oidcSecretKey,
+			}}},
+		)
 	}
 	if cacheAccess != nil {
 		container := &nativeJob.Spec.Template.Spec.Containers[0]
@@ -1091,7 +1113,7 @@ func (r *RunnerReconciler) cleanupAuthSecret(ctx context.Context, workflowJob *a
 	return nil
 }
 
-func (r *RunnerReconciler) ensureAuthSecret(ctx context.Context, workflowJob *actionsv1alpha1.WorkflowJob, jobToken, actionToken, artifactToken string) error {
+func (r *RunnerReconciler) ensureAuthSecret(ctx context.Context, workflowJob *actionsv1alpha1.WorkflowJob, jobToken, actionToken, artifactToken, oidcToken string) error {
 	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
 		Name:      childName(workflowJob.Name, "auth"),
 		Namespace: workflowJob.Namespace,
@@ -1100,6 +1122,9 @@ func (r *RunnerReconciler) ensureAuthSecret(ctx context.Context, workflowJob *ac
 			actionsv1alpha1.LabelWorkflowJobUID: string(workflowJob.UID),
 		},
 	}, Data: map[string][]byte{jobTokenSecretKey: []byte(jobToken), actionTokenSecretKey: []byte(actionToken)}}
+	if oidcToken != "" {
+		secret.Data[oidcSecretKey] = []byte(oidcToken)
+	}
 	if artifactToken != "" {
 		secret.Data[artifact.TokenSecretKey] = []byte(artifactToken)
 	}
@@ -1126,16 +1151,7 @@ func (r *RunnerReconciler) ensureAuthSecret(ctx context.Context, workflowJob *ac
 	for key, value := range secret.Labels {
 		existing.Labels[key] = value
 	}
-	if existing.Data == nil {
-		existing.Data = map[string][]byte{}
-	}
-	existing.Data[jobTokenSecretKey] = []byte(jobToken)
-	existing.Data[actionTokenSecretKey] = []byte(actionToken)
-	if artifactToken != "" {
-		existing.Data[artifact.TokenSecretKey] = []byte(artifactToken)
-	} else {
-		delete(existing.Data, artifact.TokenSecretKey)
-	}
+	existing.Data = secret.Data
 	if apiEquality.Semantic.DeepEqual(before, existing) {
 		return nil
 	}
@@ -1153,7 +1169,7 @@ func (r *RunnerReconciler) effectiveJobTimeout(workflowJob *actionsv1alpha1.Work
 	return timeout
 }
 
-func (r *RunnerReconciler) artifactTokenLifetime(workflowJob *actionsv1alpha1.WorkflowJob, startupDeadline time.Duration) time.Duration {
+func (r *RunnerReconciler) jobCredentialLifetime(workflowJob *actionsv1alpha1.WorkflowJob, startupDeadline time.Duration) time.Duration {
 	allowance := startupDeadline + runner.CleanupTimeout
 	timeout := r.effectiveJobTimeout(workflowJob)
 	const maximumDuration = time.Duration(1<<63 - 1)

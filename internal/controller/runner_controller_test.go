@@ -361,7 +361,7 @@ func TestArtifactTokenLifetimeCoversEffectiveJobLifetime(t *testing.T) {
 	workflowJob := &actionsv1alpha1.WorkflowJob{Spec: actionsv1alpha1.WorkflowJobSpec{TimeoutSeconds: 3 * 60 * 60}}
 	startupDeadline := time.Hour - installationTokenStartMargin
 	want := 2*time.Hour + startupDeadline + runner.CleanupTimeout
-	if got := reconciler.artifactTokenLifetime(workflowJob, startupDeadline); got != want {
+	if got := reconciler.jobCredentialLifetime(workflowJob, startupDeadline); got != want {
 		t.Fatalf("artifact token lifetime = %s, want %s", got, want)
 	}
 }
@@ -370,7 +370,7 @@ func TestArtifactTokenLifetimeSaturatesForMaximumConfiguration(t *testing.T) {
 	const maximumDuration = time.Duration(1<<63 - 1)
 	reconciler := &RunnerReconciler{MaxJobTimeout: maximumDuration / time.Minute * time.Minute}
 	workflowJob := &actionsv1alpha1.WorkflowJob{Spec: actionsv1alpha1.WorkflowJobSpec{TimeoutSeconds: 9223372036}}
-	if got := reconciler.artifactTokenLifetime(workflowJob, time.Hour); got != maximumDuration {
+	if got := reconciler.jobCredentialLifetime(workflowJob, time.Hour); got != maximumDuration {
 		t.Fatalf("artifact token lifetime = %s, want %s", got, maximumDuration)
 	}
 }
@@ -2086,26 +2086,29 @@ func TestMissingPlanFailsAssignedWorkflowJob(t *testing.T) {
 }
 
 func TestExecuteWorkflowJobMintsPlannedTokenPermissions(t *testing.T) {
+	t.Run("OIDC", func(t *testing.T) {
+		testExecuteWorkflowJobMintsPlannedTokenPermissions(t, true, []runner.Step{{Run: "true"}}, false, time.Hour)
+	})
 	t.Run("external action", func(t *testing.T) {
-		testExecuteWorkflowJobMintsPlannedTokenPermissions(t, []runner.Step{{Uses: "actions/checkout@v4"}}, true, time.Hour)
+		testExecuteWorkflowJobMintsPlannedTokenPermissions(t, false, []runner.Step{{Uses: "actions/checkout@v4"}}, true, time.Hour)
 	})
 	t.Run("script only", func(t *testing.T) {
-		testExecuteWorkflowJobMintsPlannedTokenPermissions(t, []runner.Step{{Run: "true"}}, false, time.Hour)
+		testExecuteWorkflowJobMintsPlannedTokenPermissions(t, false, []runner.Step{{Run: "true"}}, false, time.Hour)
 	})
 	t.Run("expiring credentials", func(t *testing.T) {
-		testExecuteWorkflowJobMintsPlannedTokenPermissions(t, []runner.Step{{Uses: "actions/checkout@v4"}}, true, installationTokenStartMargin)
+		testExecuteWorkflowJobMintsPlannedTokenPermissions(t, false, []runner.Step{{Uses: "actions/checkout@v4"}}, true, installationTokenStartMargin)
 	})
 }
 
 func TestCacheControllerCredentials(t *testing.T) {
 	for _, mode := range []string{"", "read", "write-only", "none"} {
 		t.Run("mode="+mode, func(t *testing.T) {
-			testExecuteWorkflowJobMintsPlannedTokenPermissions(t, []runner.Step{{Run: "true"}}, false, time.Hour, mode)
+			testExecuteWorkflowJobMintsPlannedTokenPermissions(t, false, []runner.Step{{Run: "true"}}, false, time.Hour, mode)
 		})
 	}
 }
 
-func testExecuteWorkflowJobMintsPlannedTokenPermissions(t *testing.T, steps []runner.Step, wantActionToken bool, tokenLifetime time.Duration, cacheModes ...string) {
+func testExecuteWorkflowJobMintsPlannedTokenPermissions(t *testing.T, oidc bool, steps []runner.Step, wantActionToken bool, tokenLifetime time.Duration, cacheModes ...string) {
 	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
@@ -2201,12 +2204,15 @@ func testExecuteWorkflowJobMintsPlannedTokenPermissions(t *testing.T, steps []ru
 	if err := controllerutil.SetControllerReference(workflowJob, plan, scheme); err != nil {
 		t.Fatal(err)
 	}
-	if len(cacheModes) > 0 {
+	if oidc || len(cacheModes) > 0 {
 		decoded, err := runner.DecodePlan([]byte(plan.Data[jobPlanKey]))
 		if err != nil {
 			t.Fatal(err)
 		}
-		decoded.CacheMode = cacheModes[0]
+		decoded.IDTokenWrite = oidc
+		if len(cacheModes) > 0 {
+			decoded.CacheMode = cacheModes[0]
+		}
 		encoded, err := json.Marshal(decoded)
 		if err != nil {
 			t.Fatal(err)
@@ -2226,6 +2232,9 @@ func testExecuteWorkflowJobMintsPlannedTokenPermissions(t *testing.T, steps []ru
 		t.Fatal(err)
 	}
 	reconciler := &RunnerReconciler{Client: clusterClient, APIReader: clusterClient, GitHub: github, ArtifactResultsURL: "http://artifacts.example", ArtifactTokens: tokens}
+	if oidc {
+		reconciler.OIDC = testIssuer(t)
+	}
 	if len(cacheModes) > 0 {
 		reconciler.CacheEnabled = true
 		reconciler.ArtifactResultsURL = "http://results.example"
@@ -2297,6 +2306,22 @@ func testExecuteWorkflowJobMintsPlannedTokenPermissions(t *testing.T, steps []ru
 	if err := clusterClient.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: workflowJob.Name}, nativeJob); err != nil {
 		t.Fatal(err)
 	}
+	if (len(auth.Data[oidcSecretKey]) != 0) != oidc {
+		t.Fatal("incorrect OIDC credential in job Secret")
+	}
+	hasEndpoint, hasCredential := false, false
+	for _, variable := range nativeJob.Spec.Template.Spec.Containers[0].Env {
+		switch variable.Name {
+		case runner.OIDCURLVar:
+			hasEndpoint = variable.Value == "https://issuer.example/oidc/token"
+		case runner.OIDCTokenVar:
+			source := variable.ValueFrom.SecretKeyRef
+			hasCredential = source.Name == auth.Name && source.Key == oidcSecretKey
+		}
+	}
+	if hasEndpoint != oidc || hasCredential != oidc {
+		t.Fatal("incorrect OIDC environment")
+	}
 	if len(cacheModes) > 0 {
 		claims, err := reconciler.ArtifactTokens.ParseRuntimeToken(string(auth.Data[artifact.TokenSecretKey]), time.Now())
 		if err != nil {
@@ -2339,6 +2364,9 @@ func testExecuteWorkflowJobMintsPlannedTokenPermissions(t *testing.T, steps []ru
 		t.Fatal(err)
 	}
 	forkPlan := plan.DeepCopy()
+	if oidc {
+		forkPlan.Data[jobPlanKey] = runnerControllerPlanData(t, map[string]string{"issues": "read", "statuses": "read"}, steps...)
+	}
 	forkPlan.Name = childName(forkJob.Name, "plan")
 	forkPlan.ResourceVersion = ""
 	forkPlan.OwnerReferences = nil
@@ -2369,6 +2397,9 @@ func testExecuteWorkflowJobMintsPlannedTokenPermissions(t *testing.T, steps []ru
 	forkAuth := &corev1.Secret{}
 	if err := clusterClient.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: childName(forkJob.Name, "auth")}, forkAuth); err != nil {
 		t.Fatal(err)
+	}
+	if len(forkAuth.Data[oidcSecretKey]) != 0 {
+		t.Fatal("unexpected OIDC credential for fork")
 	}
 	wantForkActionToken := ""
 	if wantActionToken {
@@ -2791,7 +2822,7 @@ func TestEnsureAuthSecretStoresRunnerTokens(t *testing.T) {
 	}
 	clusterClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(workflowJob).Build()
 	reconciler := &RunnerReconciler{Client: clusterClient, APIReader: clusterClient}
-	if err := reconciler.ensureAuthSecret(context.Background(), workflowJob, "job-token", "action-token", "artifact-token"); err != nil {
+	if err := reconciler.ensureAuthSecret(context.Background(), workflowJob, "job-token", "action-token", "artifact-token", ""); err != nil {
 		t.Fatal(err)
 	}
 	secret := &corev1.Secret{}
@@ -2862,7 +2893,7 @@ func TestEnsureAuthSecretRejectsUnownedCollision(t *testing.T) {
 	}
 	clusterClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(workflowJob, secret).Build()
 	reconciler := &RunnerReconciler{Client: clusterClient, APIReader: clusterClient}
-	if err := reconciler.ensureAuthSecret(context.Background(), workflowJob, "replacement", "action-replacement", "artifact-replacement"); err == nil {
+	if err := reconciler.ensureAuthSecret(context.Background(), workflowJob, "replacement", "action-replacement", "artifact-replacement", ""); err == nil {
 		t.Fatal("unowned authentication Secret was accepted")
 	}
 	stored := &corev1.Secret{}

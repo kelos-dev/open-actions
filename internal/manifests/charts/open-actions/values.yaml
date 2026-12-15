@@ -10,6 +10,10 @@ controller:
   githubAPIURL: https://api.github.com/
   githubServerURL: https://github.com
   actionCloneBaseURL: ""
+  oidc:
+    issuer: ""
+    signingKeySecretName: ""
+    audiences: []
   workers: 4
   maxJobTimeout: 6h
   workflowRunTTLSecondsAfterFinished: null

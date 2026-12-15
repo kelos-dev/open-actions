@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,7 +30,7 @@ import (
 
 const (
 	minimumPlanVersion       = 1
-	PlanVersion              = 10
+	PlanVersion              = 11
 	ContainerName            = "runner"
 	RunnerNameEnvVar         = "RUNNER_NAME"
 	GitHubTokenEnvVar        = "OPEN_ACTIONS_GITHUB_TOKEN"
@@ -58,6 +60,7 @@ type Plan struct {
 	Needs                  Needs             `json:"-"`
 	Env                    map[string]string `json:"env,omitempty"`
 	Outputs                map[string]string `json:"outputs,omitempty"`
+	IDTokenWrite           bool              `json:"idTokenWrite,omitempty"`
 	GitHubTokenPermissions map[string]string `json:"githubTokenPermissions"`
 	TimeoutSeconds         int64             `json:"timeoutSeconds,omitempty"`
 	CleanupTimeoutSeconds  int64             `json:"cleanupTimeoutSeconds,omitempty"`
@@ -160,6 +163,8 @@ type ExecutorConfig struct {
 	GitHubToken   string
 	ActionToken   string
 	ArtifactToken string
+	OIDCURL       string
+	OIDCToken     string
 	Secrets       map[string]string
 	Variables     map[string]string
 	Environment   []string
@@ -172,6 +177,9 @@ type Executor struct {
 	runnerName  string
 	githubToken string
 	actionToken string
+	oidcURL     string
+	oidcToken   string
+	oidcClient  *http.Client
 	retryDelay  func(int) time.Duration
 	secrets     map[string]string
 	variables   map[string]string
@@ -242,6 +250,13 @@ func NewExecutor(config ExecutorConfig) (*Executor, error) {
 		return nil, errors.New("runner executor configuration is incomplete")
 	}
 	masker := newOutputMasker()
+	if config.OIDCURL != "" || config.OIDCToken != "" {
+		u, err := url.Parse(config.OIDCURL)
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || config.OIDCToken == "" {
+			return nil, errors.New("invalid OIDC request configuration")
+		}
+		masker.addSecret(config.OIDCToken)
+	}
 	addCredentialMasks(masker, config.GitHubToken)
 	if config.ActionToken != "" {
 		addCredentialMasks(masker, config.ActionToken)
@@ -254,6 +269,9 @@ func NewExecutor(config ExecutorConfig) (*Executor, error) {
 		runnerName:  config.RunnerName,
 		githubToken: config.GitHubToken,
 		actionToken: config.ActionToken,
+		oidcURL:     config.OIDCURL,
+		oidcToken:   config.OIDCToken,
+		oidcClient:  &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 		retryDelay:  actionDownloadRetryDelay,
 		secrets:     cloneStringMap(config.Secrets),
 		variables:   cloneStringMap(config.Variables),
@@ -323,6 +341,9 @@ func DecodePlan(data []byte) (*Plan, error) {
 	}
 	if plan.CacheMode != "" && !cache.ValidMode(plan.CacheMode) {
 		return nil, errors.New("job plan cache mode is invalid")
+	}
+	if plan.IDTokenWrite && plan.Version < 11 {
+		return nil, errors.New("id-token requires job plan version 11 or later")
 	}
 	if plan.Version >= 8 && !validGitHubTokenPermissions(plan.GitHubTokenPermissions) {
 		return nil, errors.New("job plan GitHub token permissions are incomplete")
@@ -452,7 +473,7 @@ func (e *Executor) executePlan(ctx context.Context, plan *Plan, workspace string
 	}
 
 	environment := append([]string(nil), e.environment...)
-	for _, name := range []string{"RUNNER_DEBUG", RunnerNameEnvVar, "RUNNER_ENVIRONMENT"} {
+	for _, name := range []string{"RUNNER_DEBUG", RunnerNameEnvVar, "RUNNER_ENVIRONMENT", idTokenURL, idTokenCredential} {
 		environment = unsetEnvironment(environment, name)
 	}
 	environment = append(environment,
@@ -492,6 +513,14 @@ func (e *Executor) executePlan(ctx context.Context, plan *Plan, workspace string
 		"RUNNER_TEMP="+filepath.Join(temporaryDirectory, "temp"),
 		"RUNNER_TOOL_CACHE="+filepath.Join(temporaryDirectory, "tool-cache"),
 	)
+	if plan.IDTokenWrite {
+		var closeOIDC func()
+		environment, closeOIDC, err = e.startOIDC(environment)
+		if err != nil {
+			return emptyResult, fmt.Errorf("start OIDC token service: %w", err)
+		}
+		defer closeOIDC()
+	}
 	if stepDebugEnabled(e.secrets, e.variables) {
 		environment = append(environment, "RUNNER_DEBUG=1")
 	}

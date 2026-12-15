@@ -88,6 +88,13 @@ func runManager(arguments []string) error {
 	healthAddress := flags.String("health-probe-bind-address", ":8081", "Address used by health probes")
 	webhookAddress := flags.String("webhook-bind-address", ":8080", "Address used by the GitHub webhook endpoint (0 disables GitHub webhooks)")
 	cacheEnabled := flags.Bool("cache-enabled", true, "Enable workflow cache credentials when the artifact service is configured")
+	issuerURL := flags.String("oidc-issuer", "", "Public HTTPS origin for job identity tokens")
+	oidcKeyFile := flags.String("oidc-signing-key-file", "", "Path to a dedicated RSA private key for job identity tokens")
+	var oidcAudiences []string
+	flags.Func("oidc-audience", "Allowed OIDC audience (repeat for multiple audiences)", func(value string) error {
+		oidcAudiences = append(oidcAudiences, value)
+		return nil
+	})
 	artifactServiceURL := flags.String("artifact-service-url", "", "Artifact service origin exposed to workflow jobs; omit to disable artifacts")
 	artifactSigningKeyFile := flags.String("artifact-signing-key-file", "", "File containing the artifact credential signing key; required with artifact-service-url")
 	artifactMaxRetentionDays := flags.Int("artifact-max-retention-days", 30, "Maximum artifact retention in days")
@@ -133,6 +140,23 @@ func runManager(arguments []string) error {
 	normalizedConsoleURL := ""
 	if *consoleURL != "" {
 		normalizedConsoleURL, err = endpointurl.NormalizeOrigin(*consoleURL, "Console URL")
+		if err != nil {
+			return err
+		}
+	}
+	var issuer *controller.OIDCIssuer
+	if *issuerURL != "" || *oidcKeyFile != "" || len(oidcAudiences) > 0 {
+		if *issuerURL == "" || *oidcKeyFile == "" || len(oidcAudiences) == 0 {
+			return errors.New("oidc-issuer, oidc-signing-key-file and oidc-audience must be specified together")
+		}
+		if *webhookAddress == "0" {
+			return errors.New("OIDC requires the webhook listener")
+		}
+		privateKey, err := os.ReadFile(*oidcKeyFile)
+		if err != nil {
+			return fmt.Errorf("read OIDC signing key: %w", err)
+		}
+		issuer, err = controller.NewOIDCIssuer(*issuerURL, privateKey, oidcAudiences)
 		if err != nil {
 			return err
 		}
@@ -250,6 +274,7 @@ func runManager(arguments []string) error {
 		ArtifactMaxRetentionDays: *artifactMaxRetentionDays,
 		CacheEnabled:             *cacheEnabled,
 		ArtifactTokens:           artifactTokens,
+		OIDC:                     issuer,
 		Metrics:                  durationMetrics,
 	}).SetupWithManager(controllerManager); err != nil {
 		return fmt.Errorf("configure Runner controller: %w", err)
@@ -276,12 +301,18 @@ func runManager(arguments []string) error {
 		}).SetupWithManager(controllerManager); err != nil {
 			return fmt.Errorf("configure webhook delivery controller: %w", err)
 		}
-		handler := &githubwebhook.GitHubHandler{
+		var handler http.Handler = &githubwebhook.GitHubHandler{
 			Namespace: *watchNamespace,
 			Client:    controllerManager.GetClient(),
 			APIReader: controllerManager.GetAPIReader(),
 			Logger:    logger,
 			Metrics:   durationMetrics,
+		}
+		if issuer != nil {
+			mux := http.NewServeMux()
+			issuer.Register(mux, controllerManager.GetAPIReader(), logger)
+			mux.Handle("/", handler)
+			handler = mux
 		}
 		webhookRunnable := &webhookServer{server: &http.Server{
 			Addr:              *webhookAddress,

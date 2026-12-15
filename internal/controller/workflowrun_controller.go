@@ -1967,6 +1967,7 @@ func (r *WorkflowRunReconciler) jobPlan(run *actionsv1alpha1.WorkflowRun, workfl
 			ContinueOnError:  step.ContinueOnError,
 		})
 	}
+	githubPermissions, idToken := jobPermissions(run, workflow.EffectivePermissions(nil, job.Permissions))
 	return &runner.Plan{
 		Version:   runner.PlanVersion,
 		CacheMode: string(job.CacheMode),
@@ -2011,14 +2012,15 @@ func (r *WorkflowRunReconciler) jobPlan(run *actionsv1alpha1.WorkflowRun, workfl
 		Matrix:                 matrix,
 		Env:                    jobEnv,
 		Outputs:                outputs,
-		GitHubTokenPermissions: githubTokenPermissions(run, workflow.EffectivePermissions(nil, job.Permissions)),
+		GitHubTokenPermissions: githubPermissions,
+		IDTokenWrite:           idToken,
 		TimeoutSeconds:         timeoutSeconds,
 		CleanupTimeoutSeconds:  int64(runner.CleanupTimeout / time.Second),
 		Steps:                  steps,
 	}, nil
 }
 
-func githubTokenPermissions(run *actionsv1alpha1.WorkflowRun, permissions workflow.Permissions) map[string]string {
+func jobPermissions(run *actionsv1alpha1.WorkflowRun, permissions workflow.Permissions) (map[string]string, bool) {
 	restrictWrites := false
 	githubSource := run.Spec.Source.GitHub
 	if policy := run.Spec.ForkPullRequest; policy != nil {
@@ -2028,12 +2030,15 @@ func githubTokenPermissions(run *actionsv1alpha1.WorkflowRun, permissions workfl
 	}
 	result := make(map[string]string, len(permissions))
 	for name, level := range permissions {
+		if name == "id-token" {
+			continue
+		}
 		if restrictWrites && level == "write" {
 			level = "read"
 		}
 		result[strings.ReplaceAll(name, "-", "_")] = level
 	}
-	return result
+	return result, !restrictWrites && permissions["id-token"] == "write"
 }
 
 func (r *WorkflowRunReconciler) waitingForApproval(ctx context.Context, run *actionsv1alpha1.WorkflowRun) (ctrl.Result, error) {

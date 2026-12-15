@@ -28,6 +28,9 @@ func TestParsePermissionsPrecedence(t *testing.T) {
 		{name: "workflow", workflow: "permissions:\n  contents: read\n  issues: write\n", want: Permissions{"contents": "read", "issues": "write"}, configured: true},
 		{name: "job overrides workflow", workflow: "permissions:\n  contents: write\n  issues: read\n", job: "    permissions:\n      statuses: write\n", want: Permissions{"statuses": "write"}, configured: true},
 		{name: "empty job", workflow: "permissions: write-all\n", job: "    permissions: {}\n", want: Permissions{}, configured: true},
+		{name: "OIDC inherited", workflow: "permissions: {id-token: write}\n", want: Permissions{"id-token": "write"}, configured: true},
+		{name: "OIDC disabled", workflow: "permissions: {id-token: write}\n", job: "    permissions: {id-token: none}\n", want: Permissions{}, configured: true},
+		{name: "write all", workflow: "permissions: write-all\n", want: Permissions{"actions": "write", "checks": "write", "contents": "write", "id-token": "write", "issues": "write", "packages": "write", "pull-requests": "write", "statuses": "write"}, configured: true},
 		{name: "read all", workflow: "permissions: read-all\n", want: Permissions{"actions": "read", "checks": "read", "contents": "read", "issues": "read", "packages": "read", "pull-requests": "read", "statuses": "read"}, configured: true},
 		{name: "none omits permission", job: "    permissions:\n      contents: none\n      packages: write\n", want: Permissions{"packages": "write"}, configured: true},
 	} {
@@ -52,6 +55,7 @@ func TestParsePermissionsPrecedence(t *testing.T) {
 func TestParseRejectsInvalidPermissions(t *testing.T) {
 	for _, permissions := range []string{
 		"permissions: admin-all\n",
+		"permissions: {id-token: read}\n",
 		"permissions:\n  deployments: write\n",
 		"permissions:\n  contents: admin\n",
 		"permissions:\n  contents: read\n  contents: write\n",

@@ -51,6 +51,13 @@ spec:
             - {{ printf "--workers=%d" (int64 .Values.controller.workers) | quote }}
             - {{ printf "--github-api-url=%s" .Values.controller.githubAPIURL | quote }}
             - {{ printf "--github-server-url=%s" .Values.controller.githubServerURL | quote }}
+            {{- if .Values.controller.oidc.issuer }}
+            - {{ printf "--oidc-issuer=%s" .Values.controller.oidc.issuer | quote }}
+            {{- range .Values.controller.oidc.audiences }}
+            - {{ printf "--oidc-audience=%s" . | quote }}
+            {{- end }}
+            - --oidc-signing-key-file=/var/run/secrets/open-actions-oidc/signing-key
+            {{- end }}
             {{- if .Values.controller.actionCloneBaseURL }}
             - {{ printf "--action-clone-base-url=%s" .Values.controller.actionCloneBaseURL | quote }}
             {{- end }}
@@ -77,6 +84,11 @@ spec:
             - name: metrics
               containerPort: 8082
           volumeMounts:
+            {{- if .Values.controller.oidc.issuer }}
+            - name: oidc
+              mountPath: /var/run/secrets/open-actions-oidc
+              readOnly: true
+            {{- end }}
             - name: temporary
               mountPath: /tmp
             {{- if .Values.artifacts.enabled }}
@@ -104,6 +116,15 @@ spec:
               drop: [ALL]
             readOnlyRootFilesystem: true
       volumes:
+        {{- if .Values.controller.oidc.issuer }}
+        - name: oidc
+          secret:
+            secretName: {{ .Values.controller.oidc.signingKeySecretName | quote }}
+            defaultMode: 0440
+            items:
+              - key: signing-key
+                path: signing-key
+        {{- end }}
         - name: temporary
           emptyDir: {}
         {{- if .Values.artifacts.enabled }}

@@ -35,6 +35,7 @@ func TestRunManagerRejectsInvalidEndpointURLs(t *testing.T) {
 		{name: "zero workers", arguments: []string{"--workers=0"}, want: "--workers must be positive"},
 		{name: "short maximum job timeout", arguments: []string{"--max-job-timeout=59s"}, want: "max job timeout must be a positive whole number of minutes"},
 		{name: "fractional maximum job timeout", arguments: []string{"--max-job-timeout=90s"}, want: "max job timeout must be a positive whole number of minutes"},
+		{name: "OIDC without listener", arguments: []string{"--webhook-bind-address=0", "--oidc-issuer=https://issuer.example", "--oidc-signing-key-file=/tmp/key", "--oidc-audience=sts"}, want: "OIDC requires the webhook listener"},
 		{name: "artifact key without URL", arguments: []string{"--artifact-signing-key-file=/tmp/key"}, want: "must be specified together"},
 		{name: "artifact URL without key", arguments: []string{"--artifact-service-url=https://artifacts.example"}, want: "must be specified together"},
 		{name: "artifact URL scheme", arguments: []string{"--artifact-service-url=git://artifacts.example", "--artifact-signing-key-file=/tmp/key"}, want: "Artifact service URL must use http or https"},
