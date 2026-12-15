@@ -162,7 +162,7 @@ func TestGitHubWorkflowJobCommitStatusLifecycle(t *testing.T) {
 		"Open Actions / CI / Lint / lint":   "https://console.example/runs/default/ci/jobs/ci-lint",
 	}
 	for _, report := range reports {
-		if report.State != "pending" || report.Description != "Queued" || report.TargetURL != wantQueued[report.Context] {
+		if report.State != "pending" || report.Description != "Pending" || report.TargetURL != wantQueued[report.Context] {
 			t.Fatalf("queued job report = %#v", report)
 		}
 		delete(wantQueued, report.Context)
@@ -203,8 +203,8 @@ func TestGitHubWorkflowJobCommitStatusLifecycle(t *testing.T) {
 	if err := reconciler.reconcileGitHubStatuses(context.Background(), run); err != nil {
 		t.Fatal(err)
 	}
-	if len(reports) != 3 || reports[2].State != "pending" || reports[2].Description != "In progress" || reports[2].TargetURL != "https://console.example/runs/default/ci/jobs/ci-build" {
-		t.Fatalf("running job report = %#v, reports = %d", reports[len(reports)-1], len(reports))
+	if len(reports) != 2 {
+		t.Fatalf("starting a job published another report: %#v", reports)
 	}
 	if err := clusterClient.Get(context.Background(), client.ObjectKeyFromObject(build), storedBuild); err != nil {
 		t.Fatal(err)
@@ -219,7 +219,7 @@ func TestGitHubWorkflowJobCommitStatusLifecycle(t *testing.T) {
 	if err := reconciler.reconcileGitHubStatuses(context.Background(), run); err != nil {
 		t.Fatal(err)
 	}
-	if len(reports) != 4 || reports[3].State != "success" || reports[3].Description != "Successful in 22s" {
+	if len(reports) != 3 || reports[2].State != "success" || reports[2].Description != "Successful in 22s" {
 		t.Fatalf("completed job report = %#v, reports = %d", reports[len(reports)-1], len(reports))
 	}
 	if err := clusterClient.Get(context.Background(), client.ObjectKeyFromObject(build), storedBuild); err != nil {
@@ -239,7 +239,7 @@ func TestGitHubWorkflowJobCommitStatusLifecycle(t *testing.T) {
 	if err := clusterClient.Get(context.Background(), client.ObjectKeyFromObject(build), storedBuild); err != nil {
 		t.Fatal(err)
 	}
-	if status := workflowJobCommitStatus(storedBuild); status == nil || status.ReportDigest != commitStatusReportDigest(buildRequest) || len(reports) != 4 {
+	if status := workflowJobCommitStatus(storedBuild); status == nil || status.ReportDigest != commitStatusReportDigest(buildRequest) || len(reports) != 3 {
 		t.Fatalf("recovered completed job status = %#v, reports = %#v", status, reports)
 	}
 
@@ -257,7 +257,7 @@ func TestGitHubWorkflowJobCommitStatusLifecycle(t *testing.T) {
 	if err := clusterClient.Get(context.Background(), client.ObjectKeyFromObject(lint), storedLint); err != nil {
 		t.Fatal(err)
 	}
-	if status := workflowJobCommitStatus(storedLint); status == nil || status.State != actionsv1alpha1.GitHubCommitStatusStatePending || status.ReportDigest == "" || len(reports) != 4 {
+	if status := workflowJobCommitStatus(storedLint); status == nil || status.State != actionsv1alpha1.GitHubCommitStatusStatePending || status.ReportDigest == "" || len(reports) != 3 {
 		t.Fatalf("recovered job status = %#v, reports = %#v", status, reports)
 	}
 
@@ -273,14 +273,14 @@ func TestGitHubWorkflowJobCommitStatusLifecycle(t *testing.T) {
 	if err := clusterClient.Create(context.Background(), retry); err != nil {
 		t.Fatal(err)
 	}
-	storedLint.Status.StartTime = &start
+	storedLint.Status.Result = actionsv1alpha1.WorkflowJobResultFailure
 	if err := clusterClient.Status().Update(context.Background(), storedLint); err != nil {
 		t.Fatal(err)
 	}
 	if err := reconciler.reconcileGitHubStatuses(context.Background(), run); err != nil {
 		t.Fatal(err)
 	}
-	if len(reports) != 4 {
+	if len(reports) != 3 {
 		t.Fatalf("older attempt updated a job status; reports = %#v", reports)
 	}
 	if err := clusterClient.Delete(context.Background(), retry); err != nil {
@@ -331,7 +331,7 @@ func TestGitHubWorkflowJobCommitStatusLifecycle(t *testing.T) {
 	if err := reconciler.reconcileGitHubStatuses(context.Background(), run); err != nil {
 		t.Fatal(err)
 	}
-	if len(reports) != 4 {
+	if len(reports) != 3 {
 		t.Fatalf("older shared-revision run updated a job status; reports = %#v", reports)
 	}
 	if err := reconciler.reconcileGitHubStatuses(context.Background(), sharedRun); err != nil {
@@ -341,10 +341,10 @@ func TestGitHubWorkflowJobCommitStatusLifecycle(t *testing.T) {
 		"Open Actions / CI / Build / build": "https://console.example/runs/default/ci-pull-request/jobs/ci-pull-request-build",
 		"Open Actions / CI / Lint / lint":   "https://console.example/runs/default/ci-pull-request/jobs/ci-pull-request-lint",
 	}
-	if len(reports) != 6 {
+	if len(reports) != 5 {
 		t.Fatalf("newer shared-revision run reports = %#v", reports)
 	}
-	for _, report := range reports[4:] {
+	for _, report := range reports[3:] {
 		if report.TargetURL != wantTakeover[report.Context] {
 			t.Fatalf("takeover job report = %#v", report)
 		}
@@ -364,10 +364,10 @@ func TestGitHubWorkflowJobCommitStatusLifecycle(t *testing.T) {
 	if _, err := reconciler.finalizeGitHubStatus(context.Background(), deletingRun); err != nil {
 		t.Fatal(err)
 	}
-	if len(reports) != 7 {
+	if len(reports) != 6 {
 		t.Fatalf("deleting WorkflowRun reports = %#v", reports)
 	}
-	if report := reports[6]; report.Context != "Open Actions / CI / Lint / lint" || report.State != "error" || report.Description != "Cancelled" || report.TargetURL != "https://console.example/runs/default/ci-pull-request/jobs/ci-pull-request-lint" {
+	if report := reports[5]; report.Context != "Open Actions / CI / Lint / lint" || report.State != "error" || report.Description != "Cancelled" || report.TargetURL != "https://console.example/runs/default/ci-pull-request/jobs/ci-pull-request-lint" {
 		t.Fatalf("canceled job report = %#v", report)
 	}
 }
@@ -658,8 +658,8 @@ func TestWorkflowJobCommitStatusReportMapsLifecycle(t *testing.T) {
 		state       string
 		description string
 	}{
-		{name: "queued", state: "pending", description: "Queued"},
-		{name: "running", state: "pending", description: "In progress", configure: func(_ *actionsv1alpha1.WorkflowRun, job *actionsv1alpha1.WorkflowJob) {
+		{name: "queued", state: "pending", description: "Pending"},
+		{name: "running", state: "pending", description: "Pending", configure: func(_ *actionsv1alpha1.WorkflowRun, job *actionsv1alpha1.WorkflowJob) {
 			job.Status.StartTime = &completion
 		}},
 		{name: "success", state: "success", description: "Successful", configure: func(_ *actionsv1alpha1.WorkflowRun, job *actionsv1alpha1.WorkflowJob) {
@@ -681,7 +681,7 @@ func TestWorkflowJobCommitStatusReportMapsLifecycle(t *testing.T) {
 		{name: "deleting run", state: "error", description: "Cancelled", configure: func(run *actionsv1alpha1.WorkflowRun, _ *actionsv1alpha1.WorkflowJob) {
 			run.DeletionTimestamp = &completion
 		}},
-		{name: "rerun", state: "pending", description: "Queued", configure: func(run *actionsv1alpha1.WorkflowRun, _ *actionsv1alpha1.WorkflowJob) {
+		{name: "rerun", state: "pending", description: "Pending", configure: func(run *actionsv1alpha1.WorkflowRun, _ *actionsv1alpha1.WorkflowJob) {
 			run.Spec.Rerun = &actionsv1alpha1.WorkflowRunRerun{Attempt: 2}
 		}},
 	}
