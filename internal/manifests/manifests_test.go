@@ -704,3 +704,25 @@ func TestControllerWorkerArgument(t *testing.T) {
 		t.Fatalf("controller arguments = %v, want --workers=8", args)
 	}
 }
+
+func TestControllerOIDC(t *testing.T) {
+	chart := Chart()
+	data, err := fs.ReadFile(chart, "values.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var values map[string]any
+	if err := yaml.Unmarshal(data, &values); err != nil {
+		t.Fatal(err)
+	}
+	values["controller"].(map[string]any)["oidc"] = map[string]any{"issuer": "https://issuer.example", "signingKeySecretName": "oidc-key", "audiences": []string{"one", "two"}}
+	spec := renderWorkloadPodSpec(t, chart, "templates/deployment.yaml", values)
+	for _, arg := range []string{"--oidc-issuer=https://issuer.example", "--oidc-signing-key-file=/var/run/secrets/open-actions-oidc/signing-key", "--oidc-audience=one", "--oidc-audience=two"} {
+		if !slices.Contains(spec.Containers[0].Args, arg) {
+			t.Errorf("missing controller argument %s", arg)
+		}
+	}
+	if !slices.ContainsFunc(spec.Volumes, func(v corev1.Volume) bool { return v.Name == "oidc" && v.Secret.SecretName == "oidc-key" }) {
+		t.Fatal("missing OIDC signing key volume")
+	}
+}

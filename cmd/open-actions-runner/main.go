@@ -40,6 +40,7 @@ func run(ctx context.Context, arguments []string) (runError error) {
 	workspace := flags.String("workspace", "/workspace", "Path to the job workspace")
 	githubToken := os.Getenv(runner.GitHubTokenEnvVar)
 	actionToken := os.Getenv(runner.ActionTokenEnvVar)
+	oidcToken := os.Getenv(runner.OIDCTokenVar)
 	artifactToken := os.Getenv(runner.ArtifactTokenEnvVar)
 	logURL := os.Getenv(joblog.URLEnvVar)
 	var secrets map[string]string
@@ -48,7 +49,7 @@ func run(ctx context.Context, arguments []string) (runError error) {
 		if runError == nil || archive != nil || logURL == "" {
 			return
 		}
-		values := []string{githubToken, actionToken, artifactToken}
+		values := []string{githubToken, actionToken, artifactToken, oidcToken}
 		for _, value := range secrets {
 			values = append(values, value)
 		}
@@ -84,7 +85,7 @@ func run(ctx context.Context, arguments []string) (runError error) {
 		return fmt.Errorf("load Project variables: %w", err)
 	}
 	runnerName := os.Getenv(runner.RunnerNameEnvVar)
-	environment := withoutEnvironmentVariables(os.Environ(), runner.GitHubTokenEnvVar, runner.ActionTokenEnvVar, runner.RunnerNameEnvVar)
+	environment := withoutEnvironmentVariables(os.Environ(), runner.GitHubTokenEnvVar, runner.ActionTokenEnvVar, runner.RunnerNameEnvVar, runner.OIDCTokenVar, runner.OIDCURLVar)
 	var stdout io.Writer = os.Stdout
 	var stderr io.Writer = os.Stderr
 	var uploader *joblog.Uploader
@@ -126,6 +127,8 @@ func run(ctx context.Context, arguments []string) (runError error) {
 		GitHubToken:   githubToken,
 		ActionToken:   actionToken,
 		ArtifactToken: artifactToken,
+		OIDCToken:     oidcToken,
+		OIDCURL:       os.Getenv(runner.OIDCURLVar),
 		Secrets:       secrets,
 		Variables:     variables,
 		Environment:   environment,

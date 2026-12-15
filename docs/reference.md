@@ -839,8 +839,9 @@ with the other step logs.
 
 Open Actions accepts `permissions` at the workflow and job levels for
 `actions`, `checks`, `contents`, `issues`, `packages`, `pull-requests`, and
-`statuses`. Each value may be `read`, `write`, or `none`; `write` includes
-read access. `read-all`, `write-all`, and `{}` are also supported. A permission
+`statuses`. Each accepts `read`, `write`, or `none`. Write access includes
+read access. The additional [`id-token` permission](#openid-connect-for-workflow-jobs)
+accepts only `write` or `none`. `read-all`, `write-all`, and `{}` are also supported. A permission
 map sets every omitted permission to `none`. For `{}`, Open Actions explicitly
 requests only GitHub's repository Metadata read permission instead of omitting
 the token permission restriction.
@@ -866,9 +867,8 @@ jobs:
 
 The `label` job receives only `issues: write`; it does not inherit
 `contents: read`. Release API operations use the `contents` permission, so
-there is no separate `releases` permission. Open Actions rejects unsupported
-permission names, including `id-token`, because it does not provide GitHub's
-Actions OIDC token service.
+there is no separate `releases` permission.
+Open Actions rejects unsupported permission names.
 
 Immediately before creating a job Pod, the controller requests a GitHub App
 installation token selected to the Project repository and narrowed to the
@@ -890,6 +890,94 @@ from the earliest installation-token expiry with a five-minute reserve, so a
 late-scheduled Pod fails instead of waiting for that credential to expire. The
 tokens are not refreshed during execution, so scheduling plus execution can
 still outlive them.
+
+### OpenID Connect for workflow jobs
+
+Grant `id-token: write` to the job that needs a short-lived identity.
+This permission is independent of GitHub App permissions. It accepts
+`write` or `none` and follows the same inheritance and replacement rules.
+`write-all` includes it. `read-all` and the default permissions omit it.
+Fork policies that withhold write access also withhold identity tokens.
+
+```yaml
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/123/locations/global/workloadIdentityPools/ci/providers/open-actions
+```
+
+The issuer is disabled by default. Jobs granted `id-token: write`, including
+through `write-all`, fail before Pod creation if the issuer is disabled.
+Before enabling it, create a Secret in the controller namespace with a
+`signing-key` entry containing a dedicated PEM-encoded RSA private key
+of at least 2048 bits. All controller replicas must use the same key.
+Configure the chart with values such as the following.
+
+```yaml
+controller:
+  oidc:
+    issuer: https://oidc.example.org
+    signingKeySecretName: open-actions-oidc
+    audiences:
+      - https://iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/ci/providers/open-actions
+```
+
+For manual installations set `--oidc-issuer`, `--oidc-signing-key-file`
+and `--oidc-audience` (repeat once per audience) together. Use an HTTPS origin
+without a path. Keep `controller.githubWebhookEnabled` enabled because OIDC
+shares the webhook listener. Route the following paths to the `open-actions-webhook`
+Service on port 80 behind TLS termination.
+
+- Cloud providers need read access to `/.well-known/openid-configuration`
+  and `/oidc/jwks`.
+- Runner Pods need access to `/oidc/token`. Restrict this route to your
+  runners and keep authorization headers and responses out of proxy logs.
+
+Configure your [cloud identity provider](https://cloud.google.com/iam/docs/workload-identity-federation-with-deployment-pipelines)
+to trust this installation's issuer. Match the exact audience and restrict
+access by `project_uid`, numeric `repository_id` (a string), `event_name`,
+`workflow_ref`, `job` and `ref`. For example, a release policy could require
+a `push` to `refs/heads/main` and the workflow reference
+`acme/example/.github/workflows/release.yml@refs/heads/main` in addition to
+the Project and repository IDs. Any Project can request an allowed audience.
+Treat principals who can create or modify workflow runs, jobs, plans, Pods,
+or their credentials in a trusted namespace as part of that trust boundary.
+
+Tokens use RS256 and expire after five minutes. The subject is
+`repo:OWNER/REPOSITORY:ref:REF` or `repo:OWNER/REPOSITORY:pull_request`
+for pull request and pull request target events. Claims also include
+`job_uid`, `repository`, `repository_owner`, `ref_type`, `sha`, `workflow`, `workflow_sha`,
+`run_id`, `run_number`, `run_attempt`, `head_ref`, `base_ref`, `actor`
+and `runner_environment`. The `project_uid`, `job_uid` and `job` claims are
+Open Actions extensions.
+
+Open Actions omits `actor_id`, `check_run_id`, `repository_owner_id`,
+`repository_visibility` and `repo_property_*`. Job deployment environments
+and reusable workflow calls are unsupported, so tokens also omit
+`environment`, `job_workflow_ref` and `job_workflow_sha`. Use `workflow_ref`
+and `workflow_sha` for the directly executed workflow. These differences
+from [GitHub's OIDC claims](https://docs.github.com/en/actions/reference/security/oidc)
+are tracked in [issue #31](https://github.com/kelos-dev/open-actions/issues/31).
+
+The issuer publishes one key. Replacing it and restarting the controllers
+invalidates active request credentials and can disrupt token verification
+while consumers refresh their public keys.
+
+The runner provides the [GitHub Actions OIDC request variables](https://docs.github.com/en/actions/reference/security/oidc)
+`ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN` through
+a job-local loopback service. Use the Actions toolkit or send an authenticated
+GET with a URL-encoded `&audience=...`. Omitting the audience selects the
+repository owner's URL, which must also be on the allowlist. The controller
+checks the job identity, permission and running container on each request.
+The runner masks the request credential and returned tokens and suppresses
+job outputs containing them. Keep credentials out of artifacts and caches.
 
 ### Job token workflow triggers
 
@@ -2537,12 +2625,12 @@ same immutable snapshot. Synthetic `workflow_dispatch`, `schedule`, and
 `workflow_call` runs use a bounded generated document containing their inputs,
 schedule, repository identity, and supported event metadata.
 
-The controller emits job-plan version 10, and the runner accepts versions 1
-through 10. When a release changes the job-plan version, update every Runner
+The controller emits job-plan version 11, and the runner accepts versions 1
+through 11. When a release changes the job-plan version, update every Runner
 `spec.execution.runner.image` to an image that accepts both the installed and
 target controller versions before upgrading the controller. The received job-plan
 version also determines the runner result version: plan versions 1 through 5
-use result version 1, and plan versions 6 through 10 use result version 2. A
+use result version 1, and plan versions 6 through 11 use result version 2. A
 runner that accepts more than one plan version must emit the result version
 assigned to that plan, not always the latest result version supported by the
 runner binary. Integration

@@ -28,7 +28,7 @@ CHART_CRD_DIR := $(CHART_DIR)/files/crds
 CHART_REGISTRY ?= oci://ghcr.io/kelos-dev/charts
 RELEASE_PLATFORMS ?= linux/amd64 linux/arm64 darwin/amd64 darwin/arm64
 
-.PHONY: test-cache-conformance all build fmt generate manifests update verify test image manifest release-binaries release-chart publish-chart test-e2e ginkgo
+.PHONY: test-oidc-conformance test-cache-conformance all build fmt generate manifests update verify test image manifest release-binaries release-chart publish-chart test-e2e ginkgo
 
 all: build
 
@@ -80,6 +80,11 @@ verify:
 		echo "Helm accepted a non-boolean anonymous workflow run setting" >&2; \
 		exit 1; \
 	fi
+	$(HELM) template open-actions $(CHART_DIR) --namespace open-actions-system --set controller.oidc.issuer=https://oidc.example --set controller.oidc.signingKeySecretName=issuer-key --set 'controller.oidc.audiences[0]=sts.example' >/dev/null
+	@if $(HELM) template open-actions $(CHART_DIR) --namespace open-actions-system --set controller.oidc.issuer=https://oidc.example >/dev/null 2>&1; then \
+		echo "Helm accepted an incomplete OIDC configuration" >&2; \
+		exit 1; \
+	fi
 	$(HELM) template open-actions $(CHART_DIR) --namespace open-actions-system --set controller.maxJobTimeout=1h30m >/dev/null
 	@if $(HELM) template open-actions $(CHART_DIR) --namespace open-actions-system --set controller.maxJobTimeout=90s >/dev/null 2>&1; then \
 		echo "Helm accepted a maximum job timeout that is not a whole number of minutes" >&2; \
@@ -119,6 +124,10 @@ verify:
 
 test:
 	CGO_ENABLED=$(if $(findstring -race,$(TEST_FLAGS)),1,$(shell go env CGO_ENABLED)) go test $(TEST_FLAGS) $(TEST_PACKAGES)
+
+# Requires gh, Git, and Node.js.
+test-oidc-conformance:
+	$(MAKE) test TEST_PACKAGES=./internal/runner TEST_FLAGS='-tags=oidcconformance -run TestGoogleAuthOIDC -count=1 -v'
 
 # Requires gh, Node.js, npm, Go, GNU tar, and a Docker daemon with Buildx for layer caching.
 test-cache-conformance:

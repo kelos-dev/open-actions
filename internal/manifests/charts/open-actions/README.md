@@ -47,6 +47,12 @@ approval, and secret and variable management still require sign-in. See the
 [Console reference](../../../../docs/reference.md#controller-and-console) for the
 access policies and their differences from GitHub permissions.
 
+To enable [job identity tokens](../../../../docs/reference.md#openid-connect-for-workflow-jobs),
+set `controller.oidc.issuer`, `controller.oidc.signingKeySecretName`, and
+`controller.oidc.audiences` together. The Secret must contain a dedicated RSA
+private key in `signing-key`. Configure HTTPS routing and cloud trust before
+running jobs with `id-token: write` or `write-all`.
+
 Generated WorkflowRuns omit `spec.ttlSecondsAfterFinished` by default and are
 retained indefinitely. Set `controller.workflowRunTTLSecondsAfterFinished` to
 populate that field on new runs. For example, `604800` retains each new run for

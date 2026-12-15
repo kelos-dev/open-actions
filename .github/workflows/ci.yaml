@@ -45,6 +45,10 @@ jobs:
           go-version-file: go.mod
       - name: Test
         run: make test TEST_FLAGS=-race
+      - name: OIDC client conformance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: make test-oidc-conformance
 
   test-cache-conformance:
     runs-on: ubuntu-latest

@@ -3,6 +3,9 @@ package workflowenv
 import "strings"
 
 var runnerOwnedNames = map[string]struct{}{
+	"ACTIONS_ID_TOKEN_REQUEST_URL":   {},
+	"ACTIONS_ID_TOKEN_REQUEST_TOKEN": {},
+
 	"GITHUB_ACTION_PATH":       {},
 	"GITHUB_ACTION_REPOSITORY": {},
 	"GITHUB_ACTIONS":           {},

@@ -118,7 +118,7 @@ func TestJobPlanCoversSupportedSteps(t *testing.T) {
 }
 
 func TestGitHubTokenPermissionsRestrictsForkWrites(t *testing.T) {
-	requested := workflow.Permissions{"contents": "write", "issues": "read", "pull-requests": "write", "statuses": "write"}
+	requested := workflow.Permissions{"id-token": "write", "contents": "write", "issues": "read", "pull-requests": "write", "statuses": "write"}
 	for _, tt := range []struct {
 		name      string
 		eventName actionsv1alpha1.GitHubEventName
@@ -159,7 +159,11 @@ func TestGitHubTokenPermissionsRestrictsForkWrites(t *testing.T) {
 					}},
 				}},
 			}}
-			if got := githubTokenPermissions(run, requested); !maps.Equal(got, tt.want) {
+			got, idToken := jobPermissions(run, requested)
+			if idToken != (tt.want["contents"] == "write") {
+				t.Errorf("id-token write = %v", idToken)
+			}
+			if !maps.Equal(got, tt.want) {
 				t.Fatalf("permissions = %#v, want %#v", got, tt.want)
 			}
 		})
