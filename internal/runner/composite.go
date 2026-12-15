@@ -135,7 +135,7 @@ func (e *Executor) runComposite(ctx context.Context, state *executionState, invo
 		stepOutput:        map[string]map[string]any{},
 		actionPath:        invocation.directory,
 		actionRef:         invocation.reference.Ref,
-		actionRepository:  invocation.reference.Owner + "/" + invocation.reference.Repository,
+		actionRepository:  invocation.reference.FullRepository(),
 		actionStatus:      "success",
 		scopedEnvironment: invocation.step.Env,
 		state:             state,
@@ -253,7 +253,7 @@ func (e *Executor) runCompositeScript(ctx context.Context, state *executionState
 	environment := appendEnvironment(append([]string(nil), state.environment...), invocation.step.Env)
 	environment = appendEnvironment(environment, step.Env)
 	environment = setEnvironment(environment, "GITHUB_ACTION_PATH", invocation.directory)
-	environment = setEnvironment(environment, "GITHUB_ACTION_REPOSITORY", invocation.reference.Owner+"/"+invocation.reference.Repository)
+	environment = setEnvironment(environment, "GITHUB_ACTION_REPOSITORY", invocation.reference.FullRepository())
 	environment = files.environmentVariables(environment)
 	executionError := e.executeCommandWithFiles(ctx, "/usr/bin/env", []string{"bash", "-e", "-o", "pipefail", "-c", step.Run}, directory, environment, &files, state.workspace)
 	updates, commandError := files.read()

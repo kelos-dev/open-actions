@@ -14,7 +14,7 @@ func TestParse(t *testing.T) {
 
 func TestParseRejectsUnsafeReferences(t *testing.T) {
 	for _, value := range []string{
-		"./action",
+		"./../action", "./a/../../action", ".//etc", "/action",
 		"docker://image@latest",
 		"owner/repository",
 		"owner/repository/../action@v1",

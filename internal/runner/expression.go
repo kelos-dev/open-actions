@@ -154,7 +154,7 @@ func actionLifecycleCondition(input string, invocation *actionInvocation, state 
 	context := expressionContext(state.plan, state.environment, environment, invocation.directory, values, availability, &status, state.githubToken, state.secrets, state.variables)
 	github := context.Values["github"].(map[string]any)
 	github["action_ref"] = invocation.reference.Ref
-	github["action_repository"] = invocation.reference.Owner + "/" + invocation.reference.Repository
+	github["action_repository"] = invocation.reference.FullRepository()
 	// GitHub evaluates lifecycle conditions directly without adding a success() check.
 	result, err := program.Evaluate(context)
 	if err != nil {

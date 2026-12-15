@@ -880,7 +880,7 @@ snapshot has `sendWriteTokens: false`, requested writes are reduced to reads;
 workflow.
 
 The controller stores the job token in an owned Kubernetes Secret. Jobs that
-reference external actions on the configured GitHub server also receive a
+use actions with the configured GitHub server as their clone source receive a
 separate action-download token; script-only jobs do not request one. The
 controller revokes the tokens after the job finishes and then deletes the
 Secret. [GitHub App installation tokens](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation)
@@ -983,6 +983,26 @@ restrict a personal access token, and Open Actions cannot revoke it when the
 job finishes, so grant only the necessary scopes and do not expose it to
 untrusted workflows or fork pull requests.
 
+### Local actions
+
+Use a [workspace-relative path](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsuses)
+in a workflow or composite step. Populate the workspace first. For example:
+
+```yaml
+steps:
+  - uses: actions/checkout@v4
+  - uses: ./.github/actions/build
+```
+
+The runner reads `action.yml` or, if absent, `action.yaml` when the step runs.
+It never checks out a local action automatically. Paths start at
+`GITHUB_WORKSPACE`, even in nested composites. Use `./` for the workspace root.
+An action directory or script cannot resolve outside the workspace.
+Local actions support composite, Node 20 and Node 24 runtimes, including
+JavaScript post hooks. For [local `runs.pre` hooks](https://docs.github.com/en/actions/reference/workflows-and-actions/metadata-syntax#runspre),
+the runner warns, skips the hook and its condition, and continues with `runs.main`.
+Only run local actions from trusted revisions in jobs with secrets or write access.
+
 ### External actions
 
 External action repositories on the configured GitHub server are downloaded
@@ -1002,18 +1022,20 @@ repositories within that trust boundary. No GitHub credential is sent when
 action-download token.
 
 Before the first workflow step runs, the runner recursively resolves and
-downloads every external action referenced by the job or by a nested composite
-action, including actions on steps whose `if` condition evaluates to false.
+downloads external actions reachable through the job and external composites,
+including actions on steps whose `if` condition evaluates to false.
 An unavailable action therefore fails preparation even when its step would be
 skipped. This keeps action download authentication out of workflow inputs and
-the step environment.
+the step environment. Local composites can also reference external actions,
+so jobs using only local actions also request an action-download token when
+the clone origin matches. External actions first encountered inside a local
+composite are resolved when the nested step runs.
 
 Failed action fetches are attempted up to four times with the same credentials.
 The runner waits 1, 2, and 4 seconds before retries, each with up to one additional
 second of random delay. This allows newly issued GitHub App tokens time to
 propagate and tolerates brief network failures. Retries are logged and stop when
-the job is canceled or its timeout expires. If all attempts fail, the job fails
-before any workflow step runs.
+the job is canceled or its timeout expires. If all attempts fail, the action download fails.
 
 For pull request events, Open Actions applies its merge checkout integration to
 `actions/checkout` and compatible forks whose repository is named `checkout`.
@@ -1559,7 +1581,7 @@ variables exported through `GITHUB_ENV` are available to later hooks. Omitted
 conditions default to `always()`. Explicit lifecycle conditions are evaluated
 directly, without an implicit `success()` check. Status functions describe the
 job status for the hook's phase rather than the individual action's result.
-Invalid syntax or unavailable contexts fail action preparation before workflow steps run.
+Invalid syntax or unavailable contexts fail action metadata validation.
 Evaluation errors fail the hook; remaining post hooks still run according to
 their conditions and the updated job status. These rules follow GitHub's
 [action metadata reference](https://docs.github.com/en/actions/reference/workflows-and-actions/metadata-syntax#runspost-if).
@@ -2501,7 +2523,7 @@ declared runtime is unavailable. They must also provide Git with support for
 ordinary pull requests. The controller and every runner that can execute its
 plans must use Git versions that produce identical merge results; a mismatch
 causes the runner's integration revision verification to fail. Composite
-actions support Bash run steps and external action references. Composite
+actions support Bash run steps and local or external action references. Composite
 expressions cover inputs, step
 outputs, selected GitHub and runner values, and environment variables.
 
@@ -2527,7 +2549,7 @@ runner binary. Integration
 commit construction is part of this versioned contract; changing its merge
 behavior or commit metadata requires a job-plan version transition.
 
-Docker actions, local actions, and service containers are not supported. Expressions outside the documented
+Docker actions and service containers are not supported. Expressions outside the documented
 fields and runtime contexts are rejected during planning or execution and are
 never interpreted as literal values.
 `WorkflowJob` resources are not retried or reassigned when a Runner is removed.
