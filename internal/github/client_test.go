@@ -686,3 +686,42 @@ func testPrivateKey(t *testing.T) []byte {
 	}
 	return pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
 }
+
+func TestGitHubAPIRequestMetrics(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			fmt.Fprint(w, "[]")
+			return
+		}
+		w.Header().Set("Retry-After", "60")
+		http.Error(w, "slow down", http.StatusTooManyRequests)
+	}))
+	defer server.Close()
+	var requests []string
+	client, err := NewClientWithMetrics(server.URL, server.Client(), func(operation, method string, statusCode int) {
+		requests = append(requests, fmt.Sprintf("%s %s %d", operation, method, statusCode))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	installation := &InstallationClient{client: client, token: "token", installationID: 1}
+	ctx := t.Context()
+	revision := strings.Repeat("a", 40)
+	if _, err := installation.ListLatestCommitStatuses(ctx, "acme", "example", revision, []string{"CI"}); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := installation.CreateCommitStatus(ctx, "acme", "example", revision, CreateCommitStatusRequest{State: "success"}); err == nil {
+			t.Fatal("expected rate limit")
+		}
+	}
+	client.now = func() time.Time { return time.Now().Add(2 * time.Minute) }
+	server.Close()
+	if err := installation.Revoke(ctx); err == nil {
+		t.Fatal("expected transport error")
+	}
+	want := "list_commit_statuses GET 200, create_commit_status POST 429, revoke_installation_token DELETE 0"
+	if got := strings.Join(requests, ", "); got != want {
+		t.Fatalf("recorded requests = %q, want %q", got, want)
+	}
+}

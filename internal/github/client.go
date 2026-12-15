@@ -37,6 +37,7 @@ const (
 type Client struct {
 	baseURL             *url.URL
 	httpClient          *http.Client
+	recordRequest       func(operation, method string, statusCode int)
 	now                 func() time.Time
 	installationMutex   sync.Mutex
 	installationCache   map[installationCacheKey]cachedInstallation
@@ -169,7 +170,7 @@ func (c *InstallationClient) ListLatestCommitStatuses(ctx context.Context, owner
 	for page := 1; len(remaining) > 0; page++ {
 		response := []CommitStatus{}
 		query := url.Values{"page": []string{strconv.Itoa(page)}, "per_page": []string{strconv.Itoa(perPage)}}
-		if err := c.doJSONWithQuery(ctx, http.MethodGet, requestPath, query, &response); err != nil {
+		if err := c.getJSON(ctx, "list_commit_statuses", requestPath, query, &response); err != nil {
 			return nil, fmt.Errorf("list commit statuses for %s/%s at revision %q: %w", owner, repository, revision, err)
 		}
 		for _, status := range response {
@@ -285,6 +286,12 @@ func RefName(ref string) string {
 }
 
 func NewClient(baseURL string, httpClient *http.Client) (*Client, error) {
+	return NewClientWithMetrics(baseURL, httpClient, nil)
+}
+
+// NewClientWithMetrics reports each HTTP attempt with a fixed operation name.
+// A zero status code indicates that no response was received.
+func NewClientWithMetrics(baseURL string, httpClient *http.Client, recordRequest func(operation, method string, statusCode int)) (*Client, error) {
 	normalized, err := NormalizeAPIURL(baseURL)
 	if err != nil {
 		return nil, err
@@ -297,7 +304,7 @@ func NewClient(baseURL string, httpClient *http.Client) (*Client, error) {
 		httpClient = &http.Client{Timeout: 30 * time.Second}
 	}
 	return &Client{
-		baseURL: parsed, httpClient: httpClient, now: time.Now,
+		baseURL: parsed, httpClient: httpClient, now: time.Now, recordRequest: recordRequest,
 		installationCache: map[installationCacheKey]cachedInstallation{}, installationPending: map[installationCacheKey]*installationRequest{},
 		rateLimitReset: map[int64]time.Time{},
 		appCache:       map[appCacheKey]cachedApp{}, appPending: map[appCacheKey]*appRequest{},
@@ -323,7 +330,7 @@ func (c *Client) appBotLogin(ctx context.Context, appID int64, privateKey []byte
 		ID   int64  `json:"id"`
 		Slug string `json:"slug"`
 	}{}
-	if err := c.doJSONWithQueryForInstallation(ctx, 0, http.MethodGet, "app", nil, token, &response); err != nil {
+	if err := c.doJSON(ctx, 0, "get_app", http.MethodGet, "app", nil, token, nil, &response); err != nil {
 		return "", fmt.Errorf("get authenticated GitHub App: %w", err)
 	}
 	if response.ID != appID || response.Slug == "" {
@@ -441,7 +448,7 @@ func (c *Client) createInstallation(ctx context.Context, appID, installationID i
 	if len(repositories) > 0 {
 		tokenRequest["repositories"] = repositories
 	}
-	if err := c.doJSONWithBodyForInstallation(ctx, installationID, http.MethodPost, requestPath, jwt, tokenRequest, &response); err != nil {
+	if err := c.doJSON(ctx, installationID, "create_installation_token", http.MethodPost, requestPath, nil, jwt, tokenRequest, &response); err != nil {
 		return nil, time.Time{}, fmt.Errorf("create installation access token: %w", err)
 	}
 	if response.Token == "" {
@@ -475,7 +482,7 @@ func (c *Client) revokeInstallationToken(ctx context.Context, installationID int
 	if token == "" {
 		return errors.New("installation token is required")
 	}
-	err := c.doJSONWithBodyForInstallation(ctx, installationID, http.MethodDelete, "installation/token", token, nil, nil)
+	err := c.doJSON(ctx, installationID, "revoke_installation_token", http.MethodDelete, "installation/token", nil, token, nil, nil)
 	apiError := &APIError{}
 	if errors.As(err, &apiError) && apiError.StatusCode == http.StatusUnauthorized {
 		return nil
@@ -502,12 +509,8 @@ func (c *InstallationClient) finish(err error) error {
 	return err
 }
 
-func (c *InstallationClient) doJSONWithQuery(ctx context.Context, method, requestPath string, query url.Values, destination any) error {
-	return c.finish(c.client.doJSONWithQueryForInstallation(ctx, c.installationID, method, requestPath, query, c.token, destination))
-}
-
-func (c *InstallationClient) doJSONWithBody(ctx context.Context, method, requestPath string, requestBody, destination any) error {
-	return c.finish(c.client.doJSONWithBodyForInstallation(ctx, c.installationID, method, requestPath, c.token, requestBody, destination))
+func (c *InstallationClient) getJSON(ctx context.Context, operation, requestPath string, query url.Values, destination any) error {
+	return c.finish(c.client.doJSON(ctx, c.installationID, operation, http.MethodGet, requestPath, query, c.token, nil, destination))
 }
 
 func (c *InstallationClient) ListRepositories(ctx context.Context, limit int) ([]Repository, error) {
@@ -522,7 +525,7 @@ func (c *InstallationClient) ListRepositories(ctx context.Context, limit int) ([
 			Repositories []Repository `json:"repositories"`
 		}{}
 		query := url.Values{"page": []string{strconv.Itoa(page)}, "per_page": []string{strconv.Itoa(perPage)}}
-		if err := c.doJSONWithQuery(ctx, http.MethodGet, "installation/repositories", query, &response); err != nil {
+		if err := c.getJSON(ctx, "list_repositories", "installation/repositories", query, &response); err != nil {
 			return nil, fmt.Errorf("list installation repositories: %w", err)
 		}
 		repositories = append(repositories, response.Repositories...)
@@ -539,7 +542,7 @@ func (c *InstallationClient) ListRepositories(ctx context.Context, limit int) ([
 func (c *InstallationClient) GetRepository(ctx context.Context, owner, repository string) (Repository, error) {
 	result := Repository{}
 	requestPath := "repos/" + owner + "/" + repository
-	if err := c.doJSONWithQuery(ctx, http.MethodGet, requestPath, nil, &result); err != nil {
+	if err := c.getJSON(ctx, "get_repository", requestPath, nil, &result); err != nil {
 		return Repository{}, fmt.Errorf("get repository %s/%s: %w", owner, repository, err)
 	}
 	return result, nil
@@ -548,7 +551,7 @@ func (c *InstallationClient) GetRepository(ctx context.Context, owner, repositor
 func (c *InstallationClient) ListDirectory(ctx context.Context, owner, repository, directory, revision string) ([]Content, error) {
 	requestPath := repositoryContentPath(owner, repository, directory)
 	contents := []Content{}
-	if err := c.doJSONWithQuery(ctx, http.MethodGet, requestPath, url.Values{"ref": []string{revision}}, &contents); err != nil {
+	if err := c.getJSON(ctx, "list_directory", requestPath, url.Values{"ref": []string{revision}}, &contents); err != nil {
 		return nil, fmt.Errorf("list repository directory %q from %s/%s at revision %q: %w", directory, owner, repository, revision, err)
 	}
 	if fullCommitSHA(revision) && c.cachedTokenActive() {
@@ -581,7 +584,7 @@ func (c *InstallationClient) getFile(ctx context.Context, owner, repository, fil
 		Content  string `json:"content"`
 		Encoding string `json:"encoding"`
 	}{}
-	if err := c.doJSONWithQuery(ctx, http.MethodGet, requestPath, url.Values{"ref": []string{revision}}, &content); err != nil {
+	if err := c.getJSON(ctx, "get_file", requestPath, url.Values{"ref": []string{revision}}, &content); err != nil {
 		return nil, fmt.Errorf("get repository file %q from %s/%s at revision %q: %w", filePath, owner, repository, revision, err)
 	}
 	if content.Encoding != "base64" {
@@ -608,7 +611,7 @@ func (c *InstallationClient) resolveRevision(ctx context.Context, owner, reposit
 	identity := fmt.Sprintf("resolve repository revision %q from %s/%s", revision, owner, repository)
 	requestPath := "repos/" + owner + "/" + repository + "/commits"
 	commits := []repositoryCommit{}
-	if err := c.doJSONWithQuery(ctx, http.MethodGet, requestPath, url.Values{"sha": []string{revision}, "per_page": []string{"1"}}, &commits); err != nil {
+	if err := c.getJSON(ctx, "resolve_revision", requestPath, url.Values{"sha": []string{revision}, "per_page": []string{"1"}}, &commits); err != nil {
 		return repositoryCommit{}, fmt.Errorf("%s: %w", identity, err)
 	}
 	if len(commits) == 0 {
@@ -631,7 +634,7 @@ func (c *InstallationClient) ResolveMergeBase(ctx context.Context, owner, reposi
 	response := struct {
 		MergeBaseCommit repositoryCommit `json:"merge_base_commit"`
 	}{}
-	if err := c.doJSONWithQuery(ctx, http.MethodGet, requestPath, url.Values{"per_page": []string{"1"}}, &response); err != nil {
+	if err := c.getJSON(ctx, "resolve_merge_base", requestPath, url.Values{"per_page": []string{"1"}}, &response); err != nil {
 		return "", fmt.Errorf("%s: %w", identity, err)
 	}
 	sha := response.MergeBaseCommit.SHA
@@ -646,21 +649,13 @@ func (c *InstallationClient) ResolveMergeBase(ctx context.Context, owner, reposi
 func (c *InstallationClient) CreateCommitStatus(ctx context.Context, owner, repository, revision string, request CreateCommitStatusRequest) (*CommitStatus, error) {
 	result := &CommitStatus{}
 	requestPath := "repos/" + owner + "/" + repository + "/statuses/" + revision
-	if err := c.doJSONWithBody(ctx, http.MethodPost, requestPath, request, result); err != nil {
+	if err := c.finish(c.client.doJSON(ctx, c.installationID, "create_commit_status", http.MethodPost, requestPath, nil, c.token, request, result)); err != nil {
 		return nil, fmt.Errorf("create commit status for %s/%s at revision %q: %w", owner, repository, revision, err)
 	}
 	return result, nil
 }
 
-func (c *Client) doJSONWithQueryForInstallation(ctx context.Context, installationID int64, method, requestPath string, query url.Values, token string, destination any) error {
-	return c.doJSONWithBodyAndQueryForInstallation(ctx, installationID, method, requestPath, query, token, nil, destination)
-}
-
-func (c *Client) doJSONWithBodyForInstallation(ctx context.Context, installationID int64, method, requestPath, token string, requestBody, destination any) error {
-	return c.doJSONWithBodyAndQueryForInstallation(ctx, installationID, method, requestPath, nil, token, requestBody, destination)
-}
-
-func (c *Client) doJSONWithBodyAndQueryForInstallation(ctx context.Context, installationID int64, method, requestPath string, query url.Values, token string, requestBody, destination any) error {
+func (c *Client) doJSON(ctx context.Context, installationID int64, operation, method, requestPath string, query url.Values, token string, requestBody, destination any) error {
 	if err := c.checkRateLimit(installationID); err != nil {
 		return err
 	}
@@ -686,6 +681,13 @@ func (c *Client) doJSONWithBodyAndQueryForInstallation(ctx context.Context, inst
 	request.Header.Set("User-Agent", "open-actions")
 	request.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	response, err := c.httpClient.Do(request)
+	if c.recordRequest != nil {
+		code := 0
+		if response != nil {
+			code = response.StatusCode
+		}
+		c.recordRequest(operation, method, code)
+	}
 	if err != nil {
 		return err
 	}

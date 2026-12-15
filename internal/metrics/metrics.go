@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -25,8 +26,9 @@ type DurationRecorder interface {
 	WebhookDelivery(namespace, project, event, result string, duration time.Duration)
 }
 
-// Recorder publishes Open Actions duration histograms to Prometheus.
+// Recorder publishes Open Actions metrics to Prometheus.
 type Recorder struct {
+	githubAPIRequests        *prometheus.CounterVec
 	workflowRunDuration      *prometheus.HistogramVec
 	workflowJobQueueDuration *prometheus.HistogramVec
 	workflowJobStartDuration *prometheus.HistogramVec
@@ -35,12 +37,18 @@ type Recorder struct {
 	webhookDeliveryDuration  *prometheus.HistogramVec
 }
 
-// New registers and returns the Open Actions duration metrics.
+// New registers and returns the Open Actions metrics.
 func New(registerer prometheus.Registerer) (*Recorder, error) {
 	if registerer == nil {
 		return nil, fmt.Errorf("metrics registerer must be specified")
 	}
 	recorder := &Recorder{
+		githubAPIRequests: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: "open_actions",
+			Subsystem: "github_api",
+			Name:      "requests_total",
+			Help:      "GitHub REST API requests attempted by the controller",
+		}, []string{"operation", "method", "status_code"}),
 		workflowRunDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Namespace: "open_actions",
 			Subsystem: "workflow_run",
@@ -85,6 +93,7 @@ func New(registerer prometheus.Registerer) (*Recorder, error) {
 		}, []string{"namespace", "project", "event", "result"}),
 	}
 	collectors := []prometheus.Collector{
+		recorder.githubAPIRequests,
 		recorder.workflowRunDuration,
 		recorder.workflowJobQueueDuration,
 		recorder.workflowJobStartDuration,
@@ -94,10 +103,15 @@ func New(registerer prometheus.Registerer) (*Recorder, error) {
 	}
 	for _, collector := range collectors {
 		if err := registerer.Register(collector); err != nil {
-			return nil, fmt.Errorf("register duration metric: %w", err)
+			return nil, fmt.Errorf("register metric: %w", err)
 		}
 	}
 	return recorder, nil
+}
+
+// GitHubAPIRequest counts attempts including HTTP failures and transport errors.
+func (r *Recorder) GitHubAPIRequest(operation, method string, statusCode int) {
+	r.githubAPIRequests.WithLabelValues(operation, method, strconv.Itoa(statusCode)).Inc()
 }
 
 // WorkflowRunCompleted records the active duration when a run first completes.

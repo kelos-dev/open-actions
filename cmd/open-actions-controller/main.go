@@ -193,10 +193,6 @@ func runManager(arguments []string) error {
 	if err := actionsv1alpha1.AddToScheme(scheme); err != nil {
 		return fmt.Errorf("add actions API to scheme: %w", err)
 	}
-	github, err := githubclient.NewClient(normalizedGitHubAPIURL, nil)
-	if err != nil {
-		return err
-	}
 	gitRepository, err := gitrepository.NewClient(normalizedGitHubServerURL)
 	if err != nil {
 		return err
@@ -221,9 +217,13 @@ func runManager(arguments []string) error {
 	if err != nil {
 		return fmt.Errorf("create controller manager: %w", err)
 	}
-	durationMetrics, err := actionmetrics.New(controllermetrics.Registry)
+	metrics, err := actionmetrics.New(controllermetrics.Registry)
 	if err != nil {
-		return fmt.Errorf("register duration metrics: %w", err)
+		return fmt.Errorf("register metrics: %w", err)
+	}
+	github, err := githubclient.NewClientWithMetrics(normalizedGitHubAPIURL, nil, metrics.GitHubAPIRequest)
+	if err != nil {
+		return err
 	}
 	webhookDisabled := *webhookAddress == "0"
 	if err := (&controller.ProjectReconciler{
@@ -251,7 +251,7 @@ func runManager(arguments []string) error {
 		ConsoleURL:         normalizedConsoleURL,
 		MaxJobTimeout:      *maxJobTimeout,
 		Recorder:           controllerManager.GetEventRecorder("workflowrun-controller"),
-		Metrics:            durationMetrics,
+		Metrics:            metrics,
 	}).SetupWithManager(controllerManager); err != nil {
 		return fmt.Errorf("configure WorkflowRun controller: %w", err)
 	}
@@ -275,7 +275,7 @@ func runManager(arguments []string) error {
 		CacheEnabled:             *cacheEnabled,
 		ArtifactTokens:           artifactTokens,
 		OIDC:                     issuer,
-		Metrics:                  durationMetrics,
+		Metrics:                  metrics,
 	}).SetupWithManager(controllerManager); err != nil {
 		return fmt.Errorf("configure Runner controller: %w", err)
 	}
@@ -297,7 +297,7 @@ func runManager(arguments []string) error {
 			GitRepository:                      gitRepository,
 			Logger:                             logger,
 			WorkflowRunTTLSecondsAfterFinished: workflowRunTTLSecondsAfterFinished,
-			Metrics:                            durationMetrics,
+			Metrics:                            metrics,
 		}).SetupWithManager(controllerManager); err != nil {
 			return fmt.Errorf("configure webhook delivery controller: %w", err)
 		}
@@ -306,7 +306,7 @@ func runManager(arguments []string) error {
 			Client:    controllerManager.GetClient(),
 			APIReader: controllerManager.GetAPIReader(),
 			Logger:    logger,
-			Metrics:   durationMetrics,
+			Metrics:   metrics,
 		}
 		if issuer != nil {
 			mux := http.NewServeMux()
