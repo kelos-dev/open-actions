@@ -51,7 +51,7 @@ func runWithDependencies(ctx context.Context, arguments []string, stdout, stderr
 }
 
 func newInstallCommand() *cobra.Command {
-	var valuesFile string
+	var valuesFile, namespace string
 	command := &cobra.Command{
 		Use:   "install",
 		Short: "Install or upgrade Open Actions in the current Kubernetes cluster with Helm",
@@ -62,8 +62,12 @@ func newInstallCommand() *cobra.Command {
 			return nil
 		},
 		RunE: func(command *cobra.Command, _ []string) error {
+			if command.Flags().Changed("namespace") && namespace == "" {
+				return fmt.Errorf("--namespace requires a namespace name")
+			}
 			deploymentInstaller, err := installer.New(installer.Config{
 				Chart:      manifests.Chart(),
+				Namespace:  namespace,
 				Helm:       "helm",
 				ValuesFile: valuesFile,
 				Stdout:     command.OutOrStdout(),
@@ -76,6 +80,7 @@ func newInstallCommand() *cobra.Command {
 			return deploymentInstaller.Install(command.Context())
 		},
 	}
+	command.Flags().StringVarP(&namespace, "namespace", "n", "", "Install only in this existing namespace with preinstalled CRDs")
 	command.Flags().StringVar(&valuesFile, "values", "", "Path to a Helm values file")
 	return command
 }

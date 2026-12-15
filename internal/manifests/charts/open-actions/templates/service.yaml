@@ -1,3 +1,4 @@
+{{- if .Values.controller.githubWebhookEnabled }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -18,3 +19,4 @@ spec:
       {{- with .Values.service.nodePort }}
       nodePort: {{ . }}
       {{- end }}
+{{- end }}

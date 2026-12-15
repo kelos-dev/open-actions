@@ -40,6 +40,9 @@ spec:
           image: "{{ .Values.console.image.repository }}:{{ .Values.console.image.tag }}"
           imagePullPolicy: {{ .Values.console.image.pullPolicy }}
           args:
+            {{- if .Values.namespaceScoped }}
+            - {{ printf "--watch-namespace=%s" .Release.Namespace | quote }}
+            {{- end }}
             {{- if .Values.artifacts.enabled }}
             - {{ printf "--log-service-url=http://open-actions-artifacts.%s.svc" .Release.Namespace | quote }}
             - --log-read-key-file=/var/run/secrets/open-actions-logs/read-key

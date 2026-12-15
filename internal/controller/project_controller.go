@@ -21,8 +21,9 @@ import (
 
 type ProjectReconciler struct {
 	client.Client
-	APIReader client.Reader
-	Recorder  events.EventRecorder
+	APIReader       client.Reader
+	Recorder        events.EventRecorder
+	WebhookDisabled bool
 }
 
 func (r *ProjectReconciler) Reconcile(ctx context.Context, request ctrl.Request) (ctrl.Result, error) {
@@ -34,7 +35,11 @@ func (r *ProjectReconciler) Reconcile(ctx context.Context, request ctrl.Request)
 	status := metav1.ConditionTrue
 	reason := "ConfigurationValid"
 	message := "Referenced credentials and workflow values are present and locally valid"
-	if owner, err := r.installationOwner(ctx, project); err != nil {
+	if !validProjectSource(project.Spec.Source) {
+		status = metav1.ConditionFalse
+		reason = "InvalidSource"
+		message = fmt.Sprintf("Project %q requires a GitHub source with positive appID and installationID", project.Name)
+	} else if owner, err := r.installationOwner(ctx, project); err != nil {
 		return ctrl.Result{}, err
 	} else if owner.UID != project.UID {
 		status = metav1.ConditionFalse
@@ -66,6 +71,11 @@ func (r *ProjectReconciler) Reconcile(ctx context.Context, request ctrl.Request)
 	return ctrl.Result{RequeueAfter: 5 * time.Minute}, nil
 }
 
+func validProjectSource(source actionsv1alpha1.ProjectSource) bool {
+	github := source.GitHub
+	return source.Type == actionsv1alpha1.SourceTypeGitHub && github != nil && github.AppID > 0 && github.InstallationID > 0
+}
+
 func (r *ProjectReconciler) validate(ctx context.Context, project *actionsv1alpha1.Project) (string, error) {
 	github := project.Spec.Source.GitHub
 	privateKey, err := secretValue(ctx, r.APIReader, project.Namespace, github.PrivateKeySecretRef)
@@ -75,8 +85,10 @@ func (r *ProjectReconciler) validate(ctx context.Context, project *actionsv1alph
 	if err := githubclient.ValidatePrivateKey(privateKey); err != nil {
 		return "InvalidCredentials", fmt.Errorf("validate GitHub App private key: %w", err)
 	}
-	if _, err := secretValue(ctx, r.APIReader, project.Namespace, github.WebhookSecretRef); err != nil {
-		return "CredentialsUnavailable", err
+	if !r.WebhookDisabled {
+		if _, err := secretValue(ctx, r.APIReader, project.Namespace, github.WebhookSecretRef); err != nil {
+			return "CredentialsUnavailable", err
+		}
 	}
 	sources := allProjectValueSources(project)
 	if err := validateProjectSecretValues(ctx, r.APIReader, project, sources.secrets); err != nil {
@@ -96,7 +108,10 @@ func (r *ProjectReconciler) installationOwner(ctx context.Context, project *acti
 	var owner *actionsv1alpha1.Project
 	for index := range projects.Items {
 		candidate := &projects.Items[index]
-		if candidate.Spec.Source.GitHub.InstallationID == project.Spec.Source.GitHub.InstallationID && (owner == nil || projectPrecedes(candidate, owner)) {
+		if !validProjectSource(candidate.Spec.Source) || candidate.Spec.Source.GitHub.InstallationID != project.Spec.Source.GitHub.InstallationID {
+			continue
+		}
+		if owner == nil || projectPrecedes(candidate, owner) {
 			owner = candidate
 		}
 	}
@@ -141,7 +156,7 @@ func (r *ProjectReconciler) projectsForValueSource(ctx context.Context, object c
 		switch object.GetObjectKind().GroupVersionKind() {
 		case corev1.SchemeGroupVersion.WithKind("Secret"):
 			github := project.Spec.Source.GitHub
-			matched = github != nil && (github.PrivateKeySecretRef.Name == object.GetName() || github.WebhookSecretRef.Name == object.GetName())
+			matched = github != nil && (github.PrivateKeySecretRef.Name == object.GetName() || !r.WebhookDisabled && github.WebhookSecretRef.Name == object.GetName())
 			for _, source := range sources.secrets {
 				matched = matched || source.Name == object.GetName()
 			}

@@ -3,8 +3,10 @@ package apischema
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -972,6 +974,47 @@ func TestRunnerImagePullSecretsContract(t *testing.T) {
 	}
 }
 
+const fullCRDDir = "../manifests/charts/open-actions/files/crds"
+
+func TestMinimalCRDs(t *testing.T) {
+	const minimalCRDDir = "../../config/crds"
+	fullFiles, err := fs.Glob(os.DirFS(fullCRDDir), "*.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	minimalFiles, err := fs.Glob(os.DirFS(minimalCRDDir), "*.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fullFiles) == 0 || !slices.Equal(fullFiles, minimalFiles) {
+		t.Fatalf("expected matching non-empty CRD sets, full = %v, minimal = %v", fullFiles, minimalFiles)
+	}
+	for _, file := range fullFiles {
+		t.Run(file, func(t *testing.T) {
+			full, _ := loadCRD(t, file)
+			data, err := os.ReadFile(filepath.Join(minimalCRDDir, file))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var minimal apiextensionsv1.CustomResourceDefinition
+			if err := yaml.UnmarshalStrict(data, &minimal); err != nil {
+				t.Fatal(err)
+			}
+			validateCRD(t, &minimal)
+			for i := range full.Spec.Versions {
+				version := &full.Spec.Versions[i]
+				version.AdditionalPrinterColumns = nil
+				version.Schema.OpenAPIV3Schema = &apiextensionsv1.JSONSchemaProps{
+					Type: "object", XPreserveUnknownFields: new(true),
+				}
+			}
+			if minimal.Name != full.Name || !reflect.DeepEqual(minimal.Spec, full.Spec) {
+				t.Fatalf("minimal CRD %q must preserve the API names, versions, scope and subresources with only a preserve-unknown-fields schema", minimal.Name)
+			}
+		})
+	}
+}
+
 func TestCRDConventions(t *testing.T) {
 	tests := []struct {
 		file                    string
@@ -1820,7 +1863,7 @@ func convertCRD(t *testing.T, crd *apiextensionsv1.CustomResourceDefinition) *ap
 
 func loadCRD(t *testing.T, name string) (*apiextensionsv1.CustomResourceDefinition, int) {
 	t.Helper()
-	path := filepath.Join("..", "manifests", "charts", "open-actions", "templates", "crds", name)
+	path := filepath.Join(fullCRDDir, name)
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read %s: %v", path, err)

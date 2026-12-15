@@ -30,6 +30,9 @@ integration.
 
 ## Quickstart
 
+For clusters with namespace-only permissions or restrictions on incoming
+webhooks, see [Install in one existing namespace](#install-in-one-existing-namespace).
+
 This path installs the latest release, connects one GitHub App installation,
 and creates one Linux runner. Before starting, you need:
 
@@ -258,6 +261,53 @@ Use that same release tag for each RunnerSet's runner image instead of
 `latest`. See the [Helm
 values](internal/manifests/charts/open-actions/README.md#values) to configure
 storage, resources, image pull policies, or an externally exposed Console.
+
+## Install in one existing namespace
+
+Use a dedicated namespace such as `team-ci`. The platform team registers the
+five namespaced resource types once, before the application install. Use the
+[full schemas](internal/manifests/charts/open-actions/files/crds) where permitted.
+For platforms that require minimal schemas, submit the five manifests in
+[`config/crds/`](config/crds/) through the platform's CRD review process. They
+serve `actions.kelos.dev/v1alpha1` and retain status and RunnerSet scaling.
+Open Actions requires no Kubernetes admission or conversion webhooks.
+
+**Minimal schemas remove API server field validation, defaults, and immutability
+checks**, including the rules that freeze a WorkflowRun's source and fork
+approval policy. Limit direct writes to trusted administrators and the Open
+Actions service accounts. Use the Console for manual runs and approvals.
+Check resource compatibility before changing controller versions. Submit
+additional CRDs or API versions separately through platform review.
+
+From a checkout matching the CLI and component images, run the following
+command for both installation and upgrades. Pass the existing namespace on
+every invocation.
+
+```console
+open-actions install --namespace team-ci --values config/namespace-scoped.yaml
+```
+
+To use Helm directly with the [same values](config/namespace-scoped.yaml), run
+
+```console
+helm upgrade --install open-actions internal/manifests/charts/open-actions \
+  --namespace team-ci --values config/namespace-scoped.yaml
+```
+
+The release uses Roles and RoleBindings in `team-ci` and leaves CRD
+management to the platform.
+Keep the Project, RunnerSet, credentials, and other workflow resources in that
+namespace. Use one controller installation per namespace and avoid overlapping
+it with a cluster-wide controller.
+
+The example disables inbound GitHub webhooks. Leave the GitHub App's webhook
+inactive and supply the App ID, installation ID, and private key as in the
+quickstart. With minimal CRDs, omit `webhookSecretRef` and the webhook secret.
+Use the Console to dispatch a workflow with `workflow_dispatch`, or configure
+a `schedule` on the default branch. Both require outbound GitHub access.
+For automatic push and pull request triggers where GitHub deliveries are
+allowed, set `controller.githubWebhookEnabled=true` and configure the endpoint
+and webhook secret as in the quickstart.
 
 ## Inspecting workflow runs
 

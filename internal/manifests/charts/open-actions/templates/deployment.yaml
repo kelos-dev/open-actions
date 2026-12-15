@@ -41,7 +41,13 @@ spec:
           image: "{{ .Values.controller.image.repository }}:{{ .Values.controller.image.tag }}"
           imagePullPolicy: {{ .Values.controller.image.pullPolicy }}
           args:
+            {{- if .Values.namespaceScoped }}
+            - {{ printf "--watch-namespace=%s" .Release.Namespace | quote }}
+            {{- end }}
             - --leader-elect=true
+            {{- if not .Values.controller.githubWebhookEnabled }}
+            - --webhook-bind-address=0
+            {{- end }}
             - {{ printf "--workers=%d" (int64 .Values.controller.workers) | quote }}
             - {{ printf "--github-api-url=%s" .Values.controller.githubAPIURL | quote }}
             - {{ printf "--github-server-url=%s" .Values.controller.githubServerURL | quote }}
@@ -62,8 +68,10 @@ spec:
             - {{ printf "--artifact-max-retention-days=%d" (int64 .Values.artifacts.maxRetentionDays) | quote }}
             {{- end }}
           ports:
+            {{- if .Values.controller.githubWebhookEnabled }}
             - name: webhook
               containerPort: 8080
+            {{- end }}
             - name: health
               containerPort: 8081
             - name: metrics

@@ -33,6 +33,10 @@ func (r *RunnerSetReconciler) Reconcile(ctx context.Context, request ctrl.Reques
 		return ctrl.Result{}, nil
 	}
 
+	if desiredRunnerSetReplicas(runnerSet) < 0 {
+		return ctrl.Result{}, fmt.Errorf("RunnerSet %q requires non-negative replicas", runnerSet.Name)
+	}
+
 	runners, err := r.managedRunners(ctx, runnerSet)
 	if err != nil {
 		return ctrl.Result{}, err

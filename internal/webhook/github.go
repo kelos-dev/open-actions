@@ -37,6 +37,7 @@ const (
 )
 
 type GitHubHandler struct {
+	Namespace string
 	Client    client.Client
 	APIReader client.Reader
 	Logger    *slog.Logger
@@ -254,14 +255,14 @@ func (h *GitHubHandler) now() time.Time {
 
 func (h *GitHubHandler) projectForInstallation(ctx context.Context, installationID int64) (*actionsv1alpha1.Project, []byte, error) {
 	projects := &actionsv1alpha1.ProjectList{}
-	if err := h.APIReader.List(ctx, projects); err != nil {
+	if err := h.APIReader.List(ctx, projects, client.InNamespace(h.Namespace)); err != nil {
 		return nil, nil, err
 	}
 	matches := []*actionsv1alpha1.Project{}
 	for index := range projects.Items {
 		project := &projects.Items[index]
 		configured := meta.FindStatusCondition(project.Status.Conditions, actionsv1alpha1.ProjectConditionConfigured)
-		if project.Spec.Source.GitHub.InstallationID == installationID && configured != nil && configured.Status == metav1.ConditionTrue && configured.ObservedGeneration == project.Generation {
+		if github := project.Spec.Source.GitHub; github != nil && github.InstallationID == installationID && configured != nil && configured.Status == metav1.ConditionTrue && configured.ObservedGeneration == project.Generation {
 			matches = append(matches, project)
 		}
 	}

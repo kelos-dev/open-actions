@@ -8,8 +8,15 @@ and installation instructions.
 ## Command-line configuration
 
 The `open-actions` CLI uses the active kubeconfig context for Kubernetes-backed
-commands. `--kubeconfig` selects another kubeconfig file, `--context` selects a
-context, and `--namespace` overrides the context's namespace.
+commands. For `open-actions run`, `--kubeconfig` selects another kubeconfig
+file, `--context` selects a context, and `--namespace` overrides the context's
+namespace.
+
+`open-actions install` defaults to creating the `open-actions-system` namespace
+if needed. `open-actions install --namespace NAME` selects an existing namespace,
+sets `namespaceScoped=true`, and skips namespace creation. Provide the same
+flag on upgrades. The platform must supply the [CRDs](../README.md#install-in-one-existing-namespace)
+in advance for this mode.
 
 `open-actions run list` lists WorkflowRuns in one namespace. Pass
 `--all-namespaces` to list them cluster-wide. `open-actions run view RUN` shows
@@ -37,6 +44,20 @@ they do not forward Kubernetes credentials or use the Console administrator
 token.
 
 ### Controller and Console
+
+The controller and Console watch all namespaces by default. With
+`namespaceScoped=true`, Helm passes `--watch-namespace=<release namespace>`
+to both components and grants them Roles and RoleBindings in that namespace.
+This limits Project installation ownership checks, workflow discovery, and
+Console access to the selected namespace. Leader election uses a Lease there.
+Use separate GitHub App installations for independent control planes.
+
+`controller.githubWebhookEnabled` defaults to `true`. Set it to `false` to
+omit the GitHub webhook Service and pass `--webhook-bind-address=0`. This
+disables the listener and delivery processing, including queued deliveries.
+Project configuration then skips the webhook secret lookup. The full Project
+schema still requires a `webhookSecretRef` selector. Schedules, Console dispatch,
+and reruns remain available.
 
 `--github-api-url` defaults to `https://api.github.com/` and may include a
 GitHub Enterprise API path such as `/api/v3`. `--github-server-url` defaults to
@@ -97,8 +118,9 @@ jobs concurrently. WorkflowRun workers reconcile different
 repositories concurrently within a Project. GitHub status workers can
 report different commits concurrently and serialize reports for the same
 repository, commit, and workflow path. The Helm deployment enables leader
-election and runs one controller replica by default. Every ready replica accepts
-GitHub webhooks. One elected replica reconciles Kubernetes resources. If it
+election and runs one controller replica by default. When GitHub webhooks are
+enabled, every ready replica accepts deliveries. One elected replica
+reconciles Kubernetes resources. If it
 fails, reconciliation resumes after a standby acquires the lease. Enable
 `--leader-elect` when running multiple controllers outside the chart.
 
@@ -109,7 +131,7 @@ components the chart permits one voluntary eviction at a time. The scheduler
 spreads replicas across eligible nodes with a maximum skew of one. Node failover
 requires replicas on separate healthy nodes and an available Kubernetes API.
 
-`--max-job-timeout` is the cluster-wide upper bound for workflow job execution
+`--max-job-timeout` is the controller's upper bound for workflow job execution
 and defaults to `6h`. It must be a positive whole number of minutes. The Helm
 chart configures it through `controller.maxJobTimeout`.
 The Console serves HTTP on `--bind-address` (default
@@ -130,7 +152,7 @@ The controller and Console both accept
 to retain those runs indefinitely. The Helm chart passes
 `controller.workflowRunTTLSecondsAfterFinished` to both components.
 
-The Console landing page lists up to 100 WorkflowRuns across all namespaces,
+The Console landing page lists up to 100 WorkflowRuns across watched namespaces,
 newest first, and links to each run's details and jobs. Project, repository,
 workflow, status, branch/ref, and event filters are saved in the page URL and
 combined before the 100-run limit.
@@ -334,7 +356,7 @@ permission models, which require repository write permission. This authorization
 exception is tracked in [issue #175](https://github.com/kelos-dev/open-actions/issues/175).
 
 The **Runners** page (`/runners`) is available without signing in. It lists
-runners across all namespaces with their Project, health (Ready or Not ready),
+runners across watched namespaces with their Project, health (Ready or Not ready),
 capacity (Busy or Idle), and assigned WorkflowJob. Search by runner name,
 namespace, or Project and combine the search with Project, health, and capacity
 filters. The Project dropdown lists projects referenced by runners as
@@ -344,11 +366,11 @@ out-of-date condition appears as **Unknown**. The list refreshes automatically
 every five seconds while the page is visible. Updates wait while a link in the
 list has focus or text in the list is selected.
 
-The Projects page lists Project configuration across all namespaces. A Project
+The Projects page lists Project configuration across watched namespaces. A Project
 detail page lists workflow secret names without exposing their values, and
 workflow variable names and values. These views are available without signing
 in. An administrator can sign in with the Console token to add, replace, and
-delete shared Project secrets and variables in any namespace. Configure
+delete shared Project secrets and variables in any watched namespace. Configure
 `spec.secrets.secretRef` or `spec.variables.configMapRef` on the Project first;
 adding the first value creates the referenced Secret or ConfigMap if it is
 missing. Repository-specific overrides remain configured through
@@ -360,9 +382,9 @@ multiline and empty values. The Console normalizes submitted CRLF line endings
 to LF before checking the variable size limit and storing the value. Existing
 secret values are never returned to the browser. Updates require administrator
 authentication and a matching CSRF token.
-The Helm chart grants the Console cluster-wide `get`, `create`, and `update`
-access to Secrets and ConfigMaps. Console edits target only the value sources
-referenced by the selected Project in that Project's namespace. The Console also
+The Helm chart grants the Console `get`, `create`, and `update` access to
+Secrets and ConfigMaps in the watched namespaces. Console edits target only
+the value sources referenced by the selected Project in its namespace. The Console also
 reads each Project's GitHub App private key when resolving repositories for
 manual dispatches. Direct Kubernetes clients and external controllers can manage
 the same resources.
@@ -454,8 +476,10 @@ time of those runs.
 ## Kubernetes API
 
 Open Actions exposes the namespaced `Project`, `Runner`, `RunnerSet`,
-`WorkflowRun`, and `WorkflowJob` resources in `actions.kelos.dev/v1alpha1`. The installed CRD
-schemas define their fields and validation. Example manifests are available
+`WorkflowRun`, and `WorkflowJob` resources in `actions.kelos.dev/v1alpha1`. The full CRD
+schemas define their fields and validation. The [minimal CRDs](../config/crds/)
+preserve unknown fields and omit schema defaults and validation, including
+the field immutability rules described below. Example manifests are available
 under [`config/samples`](../config/samples).
 
 ### Runner execution API upgrade
@@ -490,8 +514,8 @@ integration through the discriminated `spec.source` union. The supported
 variant is `type: GitHub`, with GitHub App configuration under `source.github`.
 The project defaults `spec.workflowDirectory` to `.open-actions/workflows`. Its
 source type and GitHub App and installation IDs are immutable. Only one project
-in the cluster may claim an installation; the earliest-created project retains
-the claim, and later duplicates remain unconfigured until the owner is deleted.
+per controller scope may claim an installation. The earliest-created project
+retains the claim, and later duplicates remain unconfigured until the owner is deleted.
 A `WorkflowRun` records provider-specific event data under its own immutable
 `spec.source` union. Each WorkflowJob records its GitHub commit status under
 `status.source.github.commitStatus`. For push, ordinary pull request, and

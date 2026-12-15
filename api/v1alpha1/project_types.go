@@ -1,6 +1,8 @@
 package v1alpha1
 
 import (
+	"cmp"
+
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -47,6 +49,11 @@ type ProjectSpec struct {
 	// +kubebuilder:validation:XValidation:rule="self != '..' && !self.startsWith('../') && !self.contains('/../') && !self.endsWith('/..')",message="must not contain '..' path segments"
 	// +optional
 	WorkflowDirectory string `json:"workflowDirectory,omitempty"`
+}
+
+// EffectiveWorkflowDirectory resolves the workflow path even when the API server omits defaults.
+func (s ProjectSpec) EffectiveWorkflowDirectory() string {
+	return cmp.Or(s.WorkflowDirectory, ".open-actions/workflows")
 }
 
 // ProjectRepositoryValues selects namespace-local value sources for one repository.

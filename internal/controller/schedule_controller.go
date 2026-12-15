@@ -187,7 +187,7 @@ func (r *ScheduleReconciler) scheduledWorkflows(ctx context.Context, project *ac
 	if err != nil {
 		if emptyRepositoryError(err) {
 			r.storeScheduleCache(key, scheduleCacheEntry{
-				ProjectUID: string(project.UID), WorkflowDirectory: project.Spec.WorkflowDirectory,
+				ProjectUID: string(project.UID), WorkflowDirectory: project.Spec.EffectiveWorkflowDirectory(),
 				DefaultBranch: repository.DefaultBranch, PushedAt: repository.PushedAt, Empty: true,
 			})
 			return "", nil, nil
@@ -203,7 +203,7 @@ func (r *ScheduleReconciler) scheduledWorkflows(ctx context.Context, project *ac
 	if err != nil {
 		if !retryScheduleRepository(err) {
 			r.storeScheduleCache(key, scheduleCacheEntry{
-				ProjectUID: string(project.UID), WorkflowDirectory: project.Spec.WorkflowDirectory,
+				ProjectUID: string(project.UID), WorkflowDirectory: project.Spec.EffectiveWorkflowDirectory(),
 				DefaultBranch: repository.DefaultBranch, PushedAt: repository.PushedAt,
 				Revision: revision, DiscoveryError: err.Error(),
 			})
@@ -211,7 +211,7 @@ func (r *ScheduleReconciler) scheduledWorkflows(ctx context.Context, project *ac
 		return "", nil, err
 	}
 	r.storeScheduleCache(key, scheduleCacheEntry{
-		ProjectUID: string(project.UID), WorkflowDirectory: project.Spec.WorkflowDirectory,
+		ProjectUID: string(project.UID), WorkflowDirectory: project.Spec.EffectiveWorkflowDirectory(),
 		DefaultBranch: repository.DefaultBranch, PushedAt: repository.PushedAt,
 		Revision: revision, Workflows: workflows,
 	})
@@ -227,11 +227,11 @@ func emptyRepositoryError(err error) bool {
 }
 
 func (entry scheduleCacheEntry) matches(project *actionsv1alpha1.Project, repository githubclient.Repository) bool {
-	return entry.ProjectUID == string(project.UID) && entry.WorkflowDirectory == project.Spec.WorkflowDirectory && entry.DefaultBranch == repository.DefaultBranch
+	return entry.ProjectUID == string(project.UID) && entry.WorkflowDirectory == project.Spec.EffectiveWorkflowDirectory() && entry.DefaultBranch == repository.DefaultBranch
 }
 
 func (r *ScheduleReconciler) discoverScheduledWorkflows(ctx context.Context, project *actionsv1alpha1.Project, installation *githubclient.InstallationClient, repository githubclient.Repository, revision string) ([]scheduledWorkflow, error) {
-	contents, err := installation.ListDirectory(ctx, repository.Owner.Login, repository.Name, project.Spec.WorkflowDirectory, revision)
+	contents, err := installation.ListDirectory(ctx, repository.Owner.Login, repository.Name, project.Spec.EffectiveWorkflowDirectory(), revision)
 	if err != nil {
 		apiError := &githubclient.APIError{}
 		if errors.As(err, &apiError) && apiError.StatusCode == http.StatusNotFound && apiError.Message == "Not Found" {

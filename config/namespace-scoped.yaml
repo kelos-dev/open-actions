@@ -1,0 +1,3 @@
+namespaceScoped: true
+controller:
+  githubWebhookEnabled: false
