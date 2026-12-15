@@ -151,3 +151,31 @@ func findHistogram(t *testing.T, families []*dto.MetricFamily, name string, labe
 func localReference(name string) corev1.LocalObjectReference {
 	return corev1.LocalObjectReference{Name: name}
 }
+
+func TestGitHubAPIRequestCounter(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	recorder, err := New(registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		recorder.GitHubAPIRequest("create_commit_status", "POST", 201)
+	}
+	families, err := registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(families) != 1 || families[0].GetName() != "open_actions_github_api_requests_total" || len(families[0].Metric) != 1 {
+		t.Fatalf("unexpected metrics: %v", families)
+	}
+	metric := families[0].Metric[0]
+	want := map[string]string{"operation": "create_commit_status", "method": "POST", "status_code": "201"}
+	if metric.GetCounter().GetValue() != 2 || len(metric.Label) != len(want) {
+		t.Fatalf("unexpected request counter: %v", metric)
+	}
+	for _, label := range metric.Label {
+		if label.GetValue() != want[label.GetName()] {
+			t.Errorf("unexpected request label: %v", label)
+		}
+	}
+}

@@ -457,6 +457,26 @@ duration histograms:
 | `open_actions_webhook_request_duration_seconds` | GitHub webhook HTTP request handling | `event`, `result` |
 | `open_actions_webhook_delivery_duration_seconds` | Queued delivery creation to asynchronous workflow discovery completion | `namespace`, `project`, `event`, `result` |
 
+The `open_actions_github_api_requests_total` counter tracks outbound GitHub
+REST API attempts by the controller. Labels are `operation`, `method`, and
+`status_code` (HTTP response code, or `0` when no response arrived). Each page
+and retry counts separately. Cache hits and requests deferred locally by rate
+limits do not count. The counter excludes Git traffic, the Console, and code
+running in jobs.
+
+| Traffic | `operation` values |
+| --- | --- |
+| Commit statuses | `create_commit_status`, `list_commit_statuses` |
+| App identity and tokens | `get_app`, `create_installation_token`, `revoke_installation_token` |
+| Repositories and files | `list_repositories`, `get_repository`, `list_directory`, `get_file` |
+| Revisions | `resolve_revision`, `resolve_merge_base` |
+
+Use this Prometheus query to compare requests per second by operation.
+
+```promql
+sum by (operation) (rate(open_actions_github_api_requests_total[5m]))
+```
+
 Run and job conclusions are `success`, `failure`, `cancelled`, or `timed_out`.
 Webhook request results are `accepted`, `ignored`, `rejected`, or `error`, and
 delivery results are `completed` or `failed`. Unknown or unsupported event names
