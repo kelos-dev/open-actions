@@ -9,13 +9,28 @@ import (
 )
 
 type Reference struct {
+	Local      bool
 	Owner      string
 	Repository string
 	Path       string
 	Ref        string
 }
 
+func (r Reference) FullRepository() string {
+	if r.Local {
+		return ""
+	}
+	return r.Owner + "/" + r.Repository
+}
+
 func Parse(value string) (Reference, error) {
+	if strings.HasPrefix(value, "./") {
+		subpath := strings.TrimPrefix(value, "./")
+		if strings.HasPrefix(subpath, "/") || strings.ContainsAny(subpath, "\\\x00") || strings.Contains("/"+subpath+"/", "/../") {
+			return Reference{}, fmt.Errorf("action reference %q contains an unsafe workspace path", value)
+		}
+		return Reference{Local: true, Path: path.Clean(subpath)}, nil
+	}
 	at := strings.LastIndex(value, "@")
 	if at <= 0 || at == len(value)-1 {
 		return Reference{}, fmt.Errorf("action reference %q must have the form owner/repository[/path]@ref", value)

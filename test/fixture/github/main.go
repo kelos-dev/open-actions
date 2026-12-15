@@ -46,6 +46,11 @@ jobs:
     runs-on: [ubuntu-latest, docker]
     steps:
       - uses: actions/checkout@v4
+      - uses: ./local/composite
+      - uses: ./local
+        continue-on-error: true
+      - uses: ./local/broken
+        continue-on-error: true
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -1116,12 +1121,24 @@ func createRepositories(dataDirectory string) (fixtureRevisions, error) {
 		return fixtureRevisions{}, err
 	}
 	mergeBaseSHA, err := createRepository(dataDirectory, "acme", "example", "", map[string]string{
-		pullRequestWorkflowPath:  pullRequestWorkflowData,
-		"Dockerfile.docker-e2e":  "FROM scratch\nCOPY docker-e2e /docker-e2e\nENTRYPOINT [\"/docker-e2e\"]\n",
-		"cmd/docker-e2e/main.go": "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Println(\"open actions docker e2e works\") }\n",
-		"go.mod":                 fmt.Sprintf("module example.com/fixture\n\ngo %s\n", strings.TrimPrefix(runtime.Version(), "go")),
-		"fixture.go":             "package fixture\n\nfunc Message() string { return \"open actions e2e works\" }\n",
-		"fixture_test.go":        "package fixture\n\nimport \"testing\"\n\nfunc TestMessage(t *testing.T) {\n\tif Message() != \"open actions e2e works\" { t.Fatal(\"unexpected message\") }\n}\n",
+		"local/broken/action.yml": "runs: [",
+		"local/composite/action.yml": `runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: test "${{ github.action_path }}" = "$GITHUB_WORKSPACE/local/composite"
+    - uses: ./local/javascript
+`,
+		"local/javascript/action.yaml": "runs: {using: node20, main: main.js, post: post.js}\n",
+		"local/javascript/main.js": `if (__dirname !== process.env.GITHUB_ACTION_PATH) process.exit(1)
+console.log('nested workspace action ran')`,
+		"local/javascript/post.js": `console.log('workspace cleanup ran')`,
+		pullRequestWorkflowPath:    pullRequestWorkflowData,
+		"Dockerfile.docker-e2e":    "FROM scratch\nCOPY docker-e2e /docker-e2e\nENTRYPOINT [\"/docker-e2e\"]\n",
+		"cmd/docker-e2e/main.go":   "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Println(\"open actions docker e2e works\") }\n",
+		"go.mod":                   fmt.Sprintf("module example.com/fixture\n\ngo %s\n", strings.TrimPrefix(runtime.Version(), "go")),
+		"fixture.go":               "package fixture\n\nfunc Message() string { return \"open actions e2e works\" }\n",
+		"fixture_test.go":          "package fixture\n\nimport \"testing\"\n\nfunc TestMessage(t *testing.T) {\n\tif Message() != \"open actions e2e works\" { t.Fatal(\"unexpected message\") }\n}\n",
 	})
 	if err != nil {
 		return fixtureRevisions{}, err

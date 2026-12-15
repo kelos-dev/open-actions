@@ -2055,7 +2055,7 @@ runs:
 	if err := os.WriteFile(filepath.Join(directory, "action.yml"), []byte(metadata), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, err := loadActionDefinition(directory)
+	_, err := loadActionDefinition(directory, os.ReadFile)
 	if err == nil || !strings.Contains(err.Error(), `input "debug" default: context "secrets" is unavailable`) {
 		t.Fatalf("loadActionDefinition() error = %v", err)
 	}
@@ -2073,7 +2073,7 @@ runs:
 	if err := os.WriteFile(filepath.Join(directory, "action.yml"), []byte(metadata), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, err := loadActionDefinition(directory)
+	_, err := loadActionDefinition(directory, os.ReadFile)
 	if err == nil || !strings.Contains(err.Error(), `context "secrets" is unavailable`) {
 		t.Fatalf("loadActionDefinition() error = %v", err)
 	}

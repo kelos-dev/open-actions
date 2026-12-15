@@ -103,6 +103,10 @@ func (r *actionResolver) prepareAll(ctx context.Context, steps []Step) error {
 }
 
 func (r *actionResolver) prepareAction(ctx context.Context, uses string, preparedDepths map[string]int, stack map[string]bool) (int, error) {
+	// Checkout and earlier steps can create or replace workspace actions.
+	if strings.HasPrefix(uses, "./") {
+		return 0, nil
+	}
 	action, err := r.resolve(ctx, uses)
 	if err != nil {
 		return 0, err
@@ -147,29 +151,38 @@ func (r *actionResolver) resolve(ctx context.Context, uses string) (preparedActi
 	if action, found := r.actions[key]; found {
 		return action, nil
 	}
-	repositoryKey := reference.Owner + "/" + reference.Repository + "@" + reference.Ref
-	repositoryDirectory, found := r.repositories[repositoryKey]
-	if !found {
-		r.nextDirectory++
-		repositoryDirectory = filepath.Join(r.directory, strconv.Itoa(r.nextDirectory))
-		if err := r.download(ctx, reference, repositoryDirectory); err != nil {
-			if cleanupErr := os.RemoveAll(repositoryDirectory); cleanupErr != nil {
-				return preparedAction{}, errors.Join(err, fmt.Errorf("clean failed action download: %w", cleanupErr))
-			}
-			return preparedAction{}, err
-		}
-		r.repositories[repositoryKey] = repositoryDirectory
+	var actionDirectory string
+	workspace := environmentValue(r.environment, "GITHUB_WORKSPACE")
+	if reference.Local {
+		actionDirectory, err = workspacePath(workspace, filepath.Join(workspace, reference.Path))
+	} else {
+		actionDirectory, err = r.externalDirectory(ctx, reference)
 	}
-	actionDirectory, err := withinDirectory(repositoryDirectory, reference.Path)
 	if err != nil {
-		return preparedAction{}, err
+		return preparedAction{}, fmt.Errorf("resolve action %s: %w", uses, err)
 	}
-	definition, err := loadActionDefinition(actionDirectory)
+	var definition actionDefinition
+	if reference.Local {
+		root, errOpen := os.OpenRoot(workspace)
+		if errOpen != nil {
+			return preparedAction{}, fmt.Errorf("open workspace for action %s: %w", uses, errOpen)
+		}
+		defer root.Close()
+		definition, err = loadActionDefinition(reference.Path, root.ReadFile)
+	} else {
+		definition, err = loadActionDefinition(actionDirectory, os.ReadFile)
+	}
 	if err != nil {
 		return preparedAction{}, fmt.Errorf("load action %s: %w", uses, err)
 	}
 	switch definition.Runs.Using {
 	case "node20", "node24":
+		if reference.Local {
+			if definition.Runs.Pre != "" {
+				r.logger.Warn("Skipping unsupported local action pre hook", "action", uses)
+			}
+			definition.Runs.Pre, definition.Runs.PreIf = "", ""
+		}
 		if definition.Runs.Main == "" {
 			return preparedAction{}, fmt.Errorf("action %s does not define runs.main", uses)
 		}
@@ -196,18 +209,49 @@ func (r *actionResolver) resolve(ctx context.Context, uses string) (preparedActi
 		return preparedAction{}, fmt.Errorf("action %s uses unsupported runtime %q", uses, definition.Runs.Using)
 	}
 	action := preparedAction{reference: reference, directory: actionDirectory, definition: definition}
-	r.actions[key] = action
+	if !reference.Local {
+		r.actions[key] = action
+	}
 	return action, nil
 }
 
-func (r *actionResolver) invocation(step Step, plan *Plan, token string, status *workflowexpression.Status) (*actionInvocation, error) {
-	reference, err := actionref.Parse(step.Uses)
+func workspacePath(workspace, path string) (string, error) {
+	root, err := filepath.EvalSymlinks(workspace)
+	if err != nil {
+		return "", err
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(root, resolved)
+	if err != nil || !filepath.IsLocal(rel) {
+		return "", fmt.Errorf("path %q leaves the workspace", path)
+	}
+	return resolved, nil
+}
+
+func (r *actionResolver) externalDirectory(ctx context.Context, reference actionref.Reference) (string, error) {
+	repositoryKey := reference.Owner + "/" + reference.Repository + "@" + reference.Ref
+	repositoryDirectory, found := r.repositories[repositoryKey]
+	if !found {
+		r.nextDirectory++
+		repositoryDirectory = filepath.Join(r.directory, strconv.Itoa(r.nextDirectory))
+		if err := r.download(ctx, reference, repositoryDirectory); err != nil {
+			if cleanupErr := os.RemoveAll(repositoryDirectory); cleanupErr != nil {
+				return "", errors.Join(err, fmt.Errorf("clean failed action download: %w", cleanupErr))
+			}
+			return "", err
+		}
+		r.repositories[repositoryKey] = repositoryDirectory
+	}
+	return withinDirectory(repositoryDirectory, reference.Path)
+}
+
+func (r *actionResolver) invocation(ctx context.Context, step Step, plan *Plan, token string, status *workflowexpression.Status) (*actionInvocation, error) {
+	action, err := r.resolve(ctx, step.Uses)
 	if err != nil {
 		return nil, err
-	}
-	action, found := r.actions[actionKey(reference)]
-	if !found {
-		return nil, fmt.Errorf("action %s was not prepared", step.Uses)
 	}
 	inputs, err := actionInputsForAction(action.definition.Inputs, step.With, plan, r.environment, token, action, status)
 	if err != nil {
@@ -233,8 +277,8 @@ func actionTokenForClone(plan *Plan, actionToken string) string {
 	return actionToken
 }
 
-// ActionTokenRequired reports whether a job references an external action on
-// the GitHub server that can receive the installation's action token.
+// ActionTokenRequired reports whether a job can download actions from the GitHub
+// server. Local composites can reference external actions at runtime.
 func ActionTokenRequired(plan *Plan) bool {
 	for _, step := range plan.Steps {
 		if step.Uses != "" {
@@ -317,11 +361,11 @@ func findExecutable(name string, environment []string) (string, error) {
 	return "", fmt.Errorf("executable %q was not found in PATH", name)
 }
 
-func loadActionDefinition(directory string) (actionDefinition, error) {
-	var data []byte
+func loadActionDefinition(directory string, readFile func(string) ([]byte, error)) (actionDefinition, error) {
 	var err error
+	var data []byte
 	for _, name := range []string{"action.yml", "action.yaml"} {
-		data, err = os.ReadFile(filepath.Join(directory, name))
+		data, err = readFile(filepath.Join(directory, name))
 		if err == nil {
 			break
 		}
@@ -374,10 +418,10 @@ func actionInputs(definitions map[string]actionInput, supplied map[string]string
 
 func actionInputsForAction(definitions map[string]actionInput, supplied map[string]string, plan *Plan, environment []string, token string, action preparedAction, status *workflowexpression.Status) (map[string]string, error) {
 	actionPath := ""
-	if action.definition.Runs.Using == "composite" {
+	if action.reference.Local || action.definition.Runs.Using == "composite" {
 		actionPath = action.directory
 	}
-	return actionInputsWithContext(definitions, supplied, plan, environment, token, actionPath, action.reference.Owner+"/"+action.reference.Repository, action.reference.Ref, status)
+	return actionInputsWithContext(definitions, supplied, plan, environment, token, actionPath, action.reference.FullRepository(), action.reference.Ref, status)
 }
 
 func actionInputsWithContext(definitions map[string]actionInput, supplied map[string]string, plan *Plan, environment []string, token, actionPath, actionRepository, actionRef string, status *workflowexpression.Status) (map[string]string, error) {
@@ -453,6 +497,12 @@ func (e *Executor) runJavaScriptHook(ctx context.Context, invocation *actionInvo
 	if err != nil {
 		return err
 	}
+	if invocation.reference.Local {
+		entrypointPath, err = workspacePath(state.workspace, entrypointPath)
+		if err != nil {
+			return fmt.Errorf("resolve %s entrypoint for %s: %w", hook, invocation.step.Uses, err)
+		}
+	}
 	if _, err := os.Stat(entrypointPath); err != nil {
 		return fmt.Errorf("find %s entrypoint: %w", hook, err)
 	}
@@ -463,7 +513,7 @@ func (e *Executor) runJavaScriptHook(ctx context.Context, invocation *actionInvo
 	actionEnvironment := append([]string(nil), state.environment...)
 	actionEnvironment = appendEnvironment(actionEnvironment, invocation.step.Env)
 	actionEnvironment = setEnvironment(actionEnvironment, "GITHUB_ACTION_PATH", invocation.directory)
-	actionEnvironment = setEnvironment(actionEnvironment, "GITHUB_ACTION_REPOSITORY", invocation.reference.Owner+"/"+invocation.reference.Repository)
+	actionEnvironment = setEnvironment(actionEnvironment, "GITHUB_ACTION_REPOSITORY", invocation.reference.FullRepository())
 	actionEnvironment = files.environmentVariables(actionEnvironment)
 	for name, value := range invocation.inputs {
 		actionEnvironment = setEnvironment(actionEnvironment, "INPUT_"+strings.ToUpper(strings.ReplaceAll(name, " ", "_")), value)
@@ -492,7 +542,7 @@ func (e *Executor) runJavaScriptHook(ctx context.Context, invocation *actionInvo
 }
 
 func (e *Executor) executeAction(ctx context.Context, state *executionState, step Step, cancelled bool) (map[string]string, error) {
-	invocation, err := state.resolver.invocation(step, state.plan, e.githubToken, &state.jobStatus)
+	invocation, err := state.resolver.invocation(ctx, step, state.plan, e.githubToken, &state.jobStatus)
 	if err != nil {
 		return nil, err
 	}
@@ -531,6 +581,16 @@ func (e *Executor) executeAction(ctx context.Context, state *executionState, ste
 		}
 		outputs = invocation.outputs
 	case "composite":
+		if len(state.composites) >= maxCompositeDepth {
+			return nil, fmt.Errorf("composite action nesting exceeds %d levels", maxCompositeDepth)
+		}
+		for _, directory := range state.composites {
+			if directory == invocation.directory {
+				return nil, fmt.Errorf("composite action cycle detected at %s", step.Uses)
+			}
+		}
+		state.composites = append(state.composites, invocation.directory)
+		defer func() { state.composites = state.composites[:len(state.composites)-1] }()
 		outputs, err = e.runComposite(ctx, state, invocation, cancelled)
 	default:
 		return nil, fmt.Errorf("action %s uses unsupported runtime %q", step.Uses, invocation.definition.Runs.Using)

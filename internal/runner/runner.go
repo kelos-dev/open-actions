@@ -193,6 +193,7 @@ type executionState struct {
 	secrets            map[string]string
 	variables          map[string]string
 	resolver           *actionResolver
+	composites         []string
 	posts              []*actionInvocation
 	stepOutputs        map[string]map[string]any
 	jobStatus          expression.Status

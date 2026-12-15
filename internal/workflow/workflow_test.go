@@ -1292,7 +1292,7 @@ func TestParseRejectsNonASCIIRunsOnLabel(t *testing.T) {
 }
 
 func TestParseRejectsInvalidActionReference(t *testing.T) {
-	_, err := Parse([]byte("name: CI\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: ./local-action\n"))
+	_, err := Parse([]byte("name: CI\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: ./../local-action\n"))
 	if err == nil {
 		t.Fatal("Parse() accepted an invalid action reference")
 	}
