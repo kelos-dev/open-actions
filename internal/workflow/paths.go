@@ -27,7 +27,7 @@ func (f EventFilter) NeedsChangedFiles(event Event) bool {
 		!(event.Name == "push" && strings.HasPrefix(event.Ref, "refs/tags/"))
 }
 
-func (f *EventFilter) decodePaths(name string, node *yaml.Node) error {
+func (f *EventFilter) decodePatterns(name string, node *yaml.Node) error {
 	for node.Kind == yaml.AliasNode && node.Alias != nil {
 		node = node.Alias
 	}
@@ -39,21 +39,24 @@ func (f *EventFilter) decodePaths(name string, node *yaml.Node) error {
 	}
 	patterns := make([]string, 0, len(nodes))
 	for _, child := range nodes {
-		pattern, err := decodePathPattern(name, child)
+		pattern, err := decodePattern(name, child)
 		if err != nil {
 			return err
 		}
 		patterns = append(patterns, pattern)
 	}
-	if name == "paths" {
+	switch name {
+	case "branches-ignore":
+		f.BranchesIgnore, f.branchesIgnoreSet = patterns, true
+	case "paths":
 		f.Paths, f.pathsSet = patterns, true
-	} else {
+	case "paths-ignore":
 		f.PathsIgnore, f.pathsIgnoreSet = patterns, true
 	}
 	return nil
 }
 
-func decodePathPattern(name string, node *yaml.Node) (string, error) {
+func decodePattern(name string, node *yaml.Node) (string, error) {
 	for node.Kind == yaml.AliasNode && node.Alias != nil {
 		node = node.Alias
 	}
