@@ -48,14 +48,17 @@ type Client struct {
 	appCache            map[appCacheKey]cachedApp
 	appPending          map[appCacheKey]*appRequest
 	files               *fileCache
+	mergeBases          lookupCache[mergeBaseKey]
+	defaultBranches     lookupCache[repositoryKey]
 }
 
 type InstallationClient struct {
-	client         *Client
-	token          string
-	expiresAt      time.Time
-	installationID int64
-	cacheKey       *installationCacheKey
+	client             *Client
+	token              string
+	expiresAt          time.Time
+	installationID     int64
+	cacheKey           *installationCacheKey
+	selectedRepository *Repository
 }
 
 type installationCacheKey struct {
@@ -437,8 +440,9 @@ func (c *Client) createInstallation(ctx context.Context, appID, installationID i
 	}
 	requestPath := fmt.Sprintf("app/installations/%d/access_tokens", installationID)
 	response := struct {
-		Token     string    `json:"token"`
-		ExpiresAt time.Time `json:"expires_at"`
+		Token        string       `json:"token"`
+		ExpiresAt    time.Time    `json:"expires_at"`
+		Repositories []Repository `json:"repositories"`
 	}{}
 	tokenPermissions := permissions
 	if len(tokenPermissions) == 0 {
@@ -454,7 +458,11 @@ func (c *Client) createInstallation(ctx context.Context, appID, installationID i
 	if response.Token == "" {
 		return nil, time.Time{}, errors.New("GitHub returned an empty installation access token")
 	}
-	return &InstallationClient{client: c, token: response.Token, expiresAt: response.ExpiresAt, installationID: installationID}, response.ExpiresAt, nil
+	installation := &InstallationClient{client: c, token: response.Token, expiresAt: response.ExpiresAt, installationID: installationID}
+	if len(repositories) == 1 && len(response.Repositories) == 1 {
+		installation.selectedRepository = &response.Repositories[0]
+	}
+	return installation, response.ExpiresAt, nil
 }
 
 func (c *InstallationClient) Token() string {
@@ -536,6 +544,39 @@ func (c *InstallationClient) ListRepositories(ctx context.Context, limit int) ([
 			return repositories, nil
 		}
 	}
+}
+
+// JobDefaultBranch uses the repository granted to this job. Only a fresh
+// grant that identifies the repository can authorize reuse across jobs.
+func (c *InstallationClient) JobDefaultBranch(ctx context.Context, projectUID string, repositoryID int64, owner, name, readableBranch string) (string, error) {
+	fetch := func() (string, error) {
+		repo, err := c.GetRepository(ctx, owner, name)
+		if err != nil {
+			return "", err
+		}
+		if repo.ID != repositoryID || repo.DefaultBranch == "" {
+			return "", fmt.Errorf("invalid identity or default branch for repository %s/%s", owner, name)
+		}
+		return repo.DefaultBranch, nil
+	}
+	repo := c.selectedRepository
+	if repo == nil || repo.ID == 0 {
+		return fetch()
+	}
+	if repo.ID != repositoryID {
+		return "", fmt.Errorf("job token does not grant repository %s/%s", owner, name)
+	}
+	if repo.DefaultBranch != "" {
+		return repo.DefaultBranch, nil
+	}
+	if readableBranch == "" {
+		return fetch()
+	}
+	// A stale default branch must never extend the job's cache access.
+	key := repositoryKey{projectUID: projectUID, installationID: c.installationID, repositoryID: repositoryID}
+	return c.client.defaultBranches.load(ctx, key, 5*time.Minute, func(branch string) bool {
+		return branch == readableBranch
+	}, fetch)
 }
 
 // GetRepository returns the repository identified by its owner and name.
@@ -628,7 +669,17 @@ func (c *InstallationClient) resolveRevision(ctx context.Context, owner, reposit
 
 // ResolveMergeBase returns the common ancestor selected by GitHub for two
 // commits in one repository.
-func (c *InstallationClient) ResolveMergeBase(ctx context.Context, owner, repository, baseSHA, headSHA string) (string, error) {
+func (c *InstallationClient) ResolveMergeBase(ctx context.Context, projectUID string, repositoryID int64, owner, repository, baseSHA, headSHA string) (string, error) {
+	if !fullCommitSHA(baseSHA) || !fullCommitSHA(headSHA) {
+		return "", fmt.Errorf("resolve merge base for %s/%s: expected two commit SHAs", owner, repository)
+	}
+	key := mergeBaseKey{repositoryKey: repositoryKey{projectUID: projectUID, installationID: c.installationID, repositoryID: repositoryID}, baseSHA: baseSHA, headSHA: headSHA}
+	return c.client.mergeBases.load(ctx, key, 24*time.Hour, nil, func() (string, error) {
+		return c.resolveMergeBase(ctx, owner, repository, baseSHA, headSHA)
+	})
+}
+
+func (c *InstallationClient) resolveMergeBase(ctx context.Context, owner, repository, baseSHA, headSHA string) (string, error) {
 	identity := fmt.Sprintf("resolve merge base for %s and %s from %s/%s", baseSHA, headSHA, owner, repository)
 	requestPath := "repos/" + owner + "/" + repository + "/compare/" + baseSHA + "..." + headSHA
 	response := struct {

@@ -223,7 +223,7 @@ func jobLabels(job *actionsv1alpha1.WorkflowJob) []string {
 
 func webhookEvent(event string) string {
 	switch actionsv1alpha1.GitHubEventName(event) {
-	case actionsv1alpha1.GitHubEventNamePush,
+	case "installation_repositories", "repository", actionsv1alpha1.GitHubEventNamePush,
 		actionsv1alpha1.GitHubEventNamePullRequest,
 		actionsv1alpha1.GitHubEventNameMergeGroup,
 		actionsv1alpha1.GitHubEventNameWorkflowRun,

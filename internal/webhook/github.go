@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -280,6 +281,12 @@ func (h *GitHubHandler) projectForInstallation(ctx context.Context, installation
 
 func normalize(eventName string, event *payload) (normalizedEvent, bool, error) {
 	result := normalizedEvent{Name: eventName, Action: event.Action, Actor: event.Sender.Login}
+	switch eventName {
+	case "installation_repositories":
+		return result, event.Action == "added" || event.Action == "removed", nil
+	case "repository":
+		return result, slices.Contains([]string{"edited", "renamed", "transferred", "created", "deleted"}, event.Action), nil
+	}
 	if !workflow.SupportsEventAction(eventName, event.Action) {
 		return result, false, nil
 	}

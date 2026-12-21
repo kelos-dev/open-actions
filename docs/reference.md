@@ -97,6 +97,11 @@ found. Missing contexts require reading the remaining history. GitHub App bot
 identities are cached for five minutes per App and private key, and concurrent
 lookups share a request. Failed identity lookups are not cached.
 
+The controller reuses successful merge-base comparisons for up to 24 hours
+within the same Project, installation, repository, and pair of base and head
+commit SHAs. Concurrent requests for the same comparison share one lookup.
+The process keeps up to 1,024 comparisons in memory.
+
 Workflow files read at a full commit SHA through an active cached control-plane
 installation client are reused by webhook discovery and workflow planning.
 The file cache is local to the process and holds at most 512 files and 16 MiB of
@@ -2239,10 +2244,23 @@ configured GitHub App installation, reads workflows and the latest revision
 from each default branch, and creates one deterministic `WorkflowRun` for each
 matching workflow, cron expression, and minute. Reconciliation is idempotent,
 and transient repository failures are retried during the current minute, but
-missed minutes are not backfilled. Parsed schedules are cached while a
-repository's push metadata and resolved revision remain unchanged. Planning
-verifies that a scheduled `WorkflowRun` names a valid cron expression declared
-by the selected workflow.
+missed minutes are not backfilled. Planning verifies that a scheduled
+`WorkflowRun` names a valid cron expression declared by the selected workflow.
+
+The controller evaluates cached schedules every minute. With webhooks enabled,
+it lists repositories on startup and every 15 minutes at a Project-specific
+offset. Default-branch pushes trigger a refresh of the affected repository
+on the next schedule reconciliation. Repository and installation changes can
+also trigger an earlier list refresh. If a webhook is missed, discovery of a
+new schedule can be delayed until the next scan. With webhooks disabled,
+the controller lists repositories every minute.
+
+When a cached schedule is due, the controller resolves the current default
+branch head for each due repository, even if the repository's
+push timestamp is unchanged. It also looks up repository metadata if there was
+no scan that minute. These checks prevent running a removed schedule from a
+cached revision. Frequent schedules across many repositories can cost more
+requests than the periodic scans save.
 
 Scheduled WorkflowRuns retain an idempotency finalizer until their creation
 minute ends. A TTL of zero or a manual deletion may therefore leave the run
@@ -2495,6 +2513,13 @@ allow those events to write caches; only use it when their inputs and code can
 be trusted. Ordinary `pull_request` runs write to their merge ref
 (`refs/pull/<number>/merge`), including runs from forks.
 
+The controller uses the repository ID and default branch returned with each
+job token to determine cache access. If the token response identifies the
+repository but omits the default branch, the controller can reuse a lookup for
+up to five minutes when the branch is already readable as the pushed branch or
+the pull request base. Other incomplete responses require a repository lookup.
+A repository ID mismatch prevents job startup.
+
 Entries are immutable within their Project, repository, ref, key, and cache
 version. A job searches its current ref first, then its pull-request base branch
 when applicable, then the default branch. In each scope it searches the primary
@@ -2734,6 +2759,12 @@ only from the pull request's base branch in the base repository.
 Invalid fork-controlled workflow definitions and fork candidate fan-out limit
 violations skip the ordinary `pull_request` candidate without suppressing
 independently discovered `pull_request_target` runs.
+
+The endpoint queues `installation_repositories` additions and removals.
+When the App subscribes to **Repository**, it also queues `repository`
+events with action `created`, `deleted`, `edited`, `renamed`, or
+`transferred`. These events refresh scheduled discovery and invalidate cached
+default branches for the Project. They do not trigger workflows.
 
 Queued deliveries are processed asynchronously. Invalid or unsupported workflow
 definitions fail the whole delivery before any `WorkflowRun` resources are

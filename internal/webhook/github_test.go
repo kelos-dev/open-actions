@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	actionsv1alpha1 "github.com/kelos-dev/open-actions/api/v1alpha1"
 	"github.com/kelos-dev/open-actions/internal/eventsnapshot"
@@ -21,6 +22,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
@@ -563,5 +565,57 @@ func TestNormalizeRejectsZeroPushRevisionWithoutDeletion(t *testing.T) {
 	event := &payload{After: zeroGitSHA, Ref: "refs/heads/feature"}
 	if _, _, err := normalize("push", event); err == nil {
 		t.Fatal("normalize() accepted a zero revision for a non-deletion push")
+	}
+}
+
+func TestRepositoryEventsInvalidateScheduleDiscoveryOnLeader(t *testing.T) {
+	for _, tc := range []struct{ name, body string }{
+		{"installation_repositories", `{"action":"removed","installation":{"id":2},"repositories_removed":[{"id":1}]}`},
+		{"repository", `{"action":"edited","installation":{"id":2},"repository":{"id":1,"name":"example","owner":{"login":"acme"}}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				t.Errorf("unexpected GitHub API request %s", req.URL)
+				http.NotFound(w, req)
+			}))
+			defer server.Close()
+			cluster, leader, handler, project := newPullRequestDeliveryTest(t, server, time.Now())
+			project.Status.Conditions = []metav1.Condition{{Type: actionsv1alpha1.ProjectConditionConfigured, Status: metav1.ConditionTrue, ObservedGeneration: project.Generation}}
+			if err := cluster.Update(t.Context(), project); err != nil {
+				t.Fatal(err)
+			}
+			handler.Logger = slog.Default()
+			digest := hmac.New(sha256.New, []byte("secret"))
+			digest.Write([]byte(tc.body))
+			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tc.body))
+			req.Header.Set("X-GitHub-Event", tc.name)
+			req.Header.Set("X-GitHub-Delivery", "delivery")
+			req.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(digest.Sum(nil)))
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, req)
+			if response.Code != http.StatusAccepted || !strings.Contains(response.Body.String(), `"queued":true`) {
+				t.Fatalf("webhook %d: %s", response.Code, response.Body)
+			}
+			invalidations := 0
+			leader.InvalidateSchedules = func(got *actionsv1alpha1.Project, id int64, ref string) {
+				if got.UID != project.UID || id != 0 || ref != "" {
+					t.Fatalf("invalidated Project %s, repository %d, ref %q", got.Name, id, ref)
+				}
+				invalidations++
+			}
+			key := client.ObjectKey{Namespace: project.Namespace, Name: webhookDeliveryName([]byte(tc.body))}
+			for range 2 {
+				if _, err := leader.Reconcile(t.Context(), ctrl.Request{NamespacedName: key}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			delivery := &corev1.ConfigMap{}
+			if err := cluster.Get(t.Context(), key, delivery); err != nil {
+				t.Fatal(err)
+			}
+			if invalidations != 1 || delivery.Data[deliveryStateKey] != deliveryStateCompleted || delivery.Data[deliveryRunCountKey] != "0" {
+				t.Fatalf("invalidations = %d, delivery = %v", invalidations, delivery.Data)
+			}
+		})
 	}
 }

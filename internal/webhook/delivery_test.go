@@ -525,8 +525,8 @@ func TestDeliveryCachesPullRequestMergeRevision(t *testing.T) {
 	if !slices.Equal(firstCommands, secondCommands) {
 		t.Fatalf("cached merge workflow discovery commands = %q, want %q", secondCommands, firstCommands)
 	}
-	if compareCalls != 2 {
-		t.Fatalf("merge base calls = %d, want 2", compareCalls)
+	if compareCalls != 1 {
+		t.Fatalf("merge base calls = %d, want 1", compareCalls)
 	}
 	runs := &actionsv1alpha1.WorkflowRunList{}
 	if err := clusterClient.List(context.Background(), runs); err != nil {
@@ -602,8 +602,18 @@ func TestDeliveryCachesWorkflowsAcrossEventsAtAnImmutableRevision(t *testing.T) 
 	if len(runs.Items) != 0 {
 		t.Fatalf("requested event WorkflowRuns = %d, want 0", len(runs.Items))
 	}
+	invalidated := false
+	reconciler.InvalidateSchedules = func(got *actionsv1alpha1.Project, id int64, ref string) {
+		if got.UID != project.UID || id != 1 || ref != "refs/heads/main" {
+			t.Fatalf("invalidated Project %s, repository %d, ref %q", got.Name, id, ref)
+		}
+		invalidated = true
+	}
 	push := normalizedEvent{Name: "push", Ref: "refs/heads/main", ResolveRef: "main"}
 	reconcile(enqueue("push-a", push))
+	if !invalidated {
+		t.Fatal("push did not invalidate the scheduled workflows")
+	}
 	completed := requested
 	completed.Action = "completed"
 	completed.WorkflowRun = &normalizedWorkflowRun{Conclusion: "success", HeadSHA: strings.Repeat("c", 40)}

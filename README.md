@@ -101,7 +101,8 @@ webhook, set a strong webhook secret, and grant:
   Packages, and Pull requests
 - read access to Merge queues
 - subscriptions to Push, Pull request, Merge group, Workflow run, Issues,
-  Issue comment, Pull request review comment, Pull request review, and Release
+  Issue comment, Pull request review comment, Pull request review, Release,
+  and Repository
 
 Generate a private key, then [install the
 App](https://docs.github.com/en/apps/using-github-apps/installing-your-own-github-app)

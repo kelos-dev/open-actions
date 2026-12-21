@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -573,7 +574,7 @@ func TestResolveMergeBase(t *testing.T) {
 		t.Fatal(err)
 	}
 	installation := &InstallationClient{client: client, token: "token"}
-	got, err := installation.ResolveMergeBase(context.Background(), "acme", "example", baseSHA, headSHA)
+	got, err := installation.ResolveMergeBase(context.Background(), "project", 1, "acme", "example", baseSHA, headSHA)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -724,4 +725,114 @@ func TestGitHubAPIRequestMetrics(t *testing.T) {
 	if got := strings.Join(requests, ", "); got != want {
 		t.Fatalf("recorded requests = %q, want %q", got, want)
 	}
+}
+
+func TestMergeBaseCacheScopeAndRetries(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			fmt.Fprint(w, `{"merge_base_commit":{"sha":"invalid"}}`)
+			return
+		}
+		fmt.Fprintf(w, `{"merge_base_commit":{"sha":%q}}`, strings.Repeat("c", 40))
+	}))
+	defer server.Close()
+	client, err := NewClient(server.URL, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, head := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	resolve := func(project string, installationID, repoID int64, baseSHA, headSHA string) error {
+		installation := &InstallationClient{client: client, installationID: installationID, token: "token"}
+		_, err := installation.ResolveMergeBase(t.Context(), project, repoID, "acme", "example", baseSHA, headSHA)
+		return err
+	}
+	if err := resolve("one", 1, 1, base, head); err == nil {
+		t.Fatal("invalid merge base was accepted")
+	}
+	for _, err := range []error{
+		resolve("one", 1, 1, base, head),
+		resolve("one", 1, 1, base, head),
+		resolve("two", 1, 1, base, head),
+		resolve("one", 2, 1, base, head),
+		resolve("one", 1, 2, base, head),
+		resolve("one", 1, 1, head, base),
+	} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if calls.Load() != 6 {
+		t.Fatalf("compare requests = %d, want 6", calls.Load())
+	}
+}
+
+func TestConcurrentMergeBaseLookups(t *testing.T) {
+	var c lookupCache[mergeBaseKey]
+	key := mergeBaseKey{repositoryKey: repositoryKey{projectUID: "project", repositoryID: 1}, baseSHA: strings.Repeat("a", 40), headSHA: strings.Repeat("b", 40)}
+	started, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	fetch := func() (string, error) {
+		if calls.Add(1) == 1 {
+			close(started)
+			<-release
+		}
+		return strings.Repeat("c", 40), nil
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.load(t.Context(), key, time.Hour, nil, fetch)
+		done <- err
+	}()
+	<-started
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := c.load(ctx, key, time.Hour, nil, fetch)
+	close(release)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled waiter: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.load(t.Context(), key, time.Hour, nil, fetch)
+	if err != nil || got != strings.Repeat("c", 40) || calls.Load() != 1 {
+		t.Fatalf("merge base = %q, error = %v, calls = %d", got, err, calls.Load())
+	}
+}
+
+func TestJobDefaultBranchValidatesGrantsAndLimitsReuse(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.URL.Path != "/repos/acme/example" {
+			t.Errorf("unexpected request %s", r.URL)
+		}
+		fmt.Fprint(w, `{"id":1,"default_branch":"main"}`)
+	}))
+	defer server.Close()
+	client, err := NewClient(server.URL, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(project, readable string, grant *Repository, want string, wantCalls int32) {
+		t.Helper()
+		job := &InstallationClient{client: client, installationID: 2, token: "job", selectedRepository: grant}
+		branch, err := job.JobDefaultBranch(t.Context(), project, 1, "acme", "example", readable)
+		if branch != want || (err != nil) != (want == "") || calls.Load() != wantCalls {
+			t.Fatalf("grant %#v, readable %q: branch = %q, err = %v, lookups = %d, want %q and %d lookups", grant, readable, branch, err, calls.Load(), want, wantCalls)
+		}
+	}
+	partial := &Repository{ID: 1}
+	check("one", "main", partial, "main", 1)
+	check("one", "main", partial, "main", 1)
+	check("one", "main", &Repository{ID: 2}, "", 1)
+	check("one", "main", &Repository{ID: 1, DefaultBranch: "stable"}, "stable", 1)
+	check("one", "other", partial, "main", 2)
+	check("one", "", partial, "main", 3)
+	check("one", "main", nil, "main", 4)
+	check("two", "main", partial, "main", 5)
+	client.InvalidateDefaultBranches("one")
+	check("two", "main", partial, "main", 5)
+	check("one", "main", partial, "main", 6)
 }

@@ -108,6 +108,11 @@ func TestRecorderRejectsInvalidLifecycleIntervals(t *testing.T) {
 }
 
 func TestWebhookEventUsesBoundedLabels(t *testing.T) {
+	for _, event := range []string{"installation_repositories", "repository"} {
+		if got := webhookEvent(event); got != event {
+			t.Fatalf("webhook event = %q, want %q", got, event)
+		}
+	}
 	if got := webhookEvent("user-controlled-event"); got != "unknown" {
 		t.Fatalf("webhook event label = %q, want unknown", got)
 	}
