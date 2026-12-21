@@ -66,6 +66,11 @@ type queuedDelivery struct {
 	DeliveryID    string             `json:"deliveryID"`
 }
 
+func (delivery *queuedDelivery) resolveMergeBase(ctx context.Context, installation *githubclient.InstallationClient, pr *normalizedPullRequest) (string, error) {
+	repo := delivery.Repository
+	return installation.ResolveMergeBase(ctx, delivery.ProjectUID, repo.ID, repo.Owner, repo.Name, pr.BaseSHA, pr.HeadSHA)
+}
+
 type deliveryRepository struct {
 	ID    int64  `json:"id"`
 	Owner string `json:"owner"`
@@ -93,7 +98,7 @@ func (delivery *queuedDelivery) UnmarshalJSON(data []byte) error {
 			Name: document.Payload.Repository.Name,
 		}
 	}
-	if document.Repository.ID < 1 || document.Repository.Owner == "" || document.Repository.Name == "" {
+	if document.Event.Name != "installation_repositories" && (document.Repository.ID < 1 || document.Repository.Owner == "" || document.Repository.Name == "") {
 		return errors.New("delivery repository is incomplete")
 	}
 	if repositoryFromPayload && document.Event.Name == "pull_request" && (document.Event.ResolveRef != "" || document.Event.SHA != "") {
@@ -115,6 +120,7 @@ type DeliveryReconciler struct {
 	WorkflowRunTTLSecondsAfterFinished *int32
 	Now                                func() time.Time
 	Metrics                            actionmetrics.DurationRecorder
+	InvalidateSchedules                func(*actionsv1alpha1.Project, int64, string)
 	workflowCacheOnce                  sync.Once
 	workflowCache                      *workflowRevisionCache
 }
@@ -133,11 +139,14 @@ func (h *GitHubHandler) enqueueDelivery(ctx context.Context, project *actionsv1a
 		Repository: deliveryRepository{
 			ID: event.Repository.ID, Owner: event.Repository.Owner.Login, Name: event.Repository.Name,
 		},
-		Event:         normalized,
-		EventSnapshot: eventSnapshotName(replayID),
-		ReplayID:      replayID,
-		DeliveryID:    deliveryID,
+		Event:      normalized,
+		ReplayID:   replayID,
+		DeliveryID: deliveryID,
 	}
+	if normalized.Name == "installation_repositories" || normalized.Name == "repository" {
+		return h.enqueueQueuedDelivery(ctx, project, delivery, signedBody, nil)
+	}
+	delivery.EventSnapshot = eventSnapshotName(replayID)
 	return h.enqueueQueuedDelivery(ctx, project, delivery, signedBody, signedBody)
 }
 
@@ -346,6 +355,18 @@ func (r *DeliveryReconciler) Reconcile(ctx context.Context, request ctrl.Request
 	if string(project.UID) != delivery.ProjectUID || !metav1.IsControlledBy(object, project) {
 		return ctrl.Result{}, r.finish(ctx, object, deliveryStateFailed, 0, "Project was recreated")
 	}
+	switch delivery.Event.Name {
+	case "installation_repositories", "repository":
+		r.GitHub.InvalidateDefaultBranches(delivery.ProjectUID)
+		if r.InvalidateSchedules != nil {
+			r.InvalidateSchedules(project, 0, "")
+		}
+		return ctrl.Result{}, r.finish(ctx, object, deliveryStateCompleted, 0, "")
+	case "push":
+		if r.InvalidateSchedules != nil {
+			r.InvalidateSchedules(project, delivery.Repository.ID, delivery.Event.Ref)
+		}
+	}
 	githubConfig := project.Spec.Source.GitHub
 	privateKey, err := readSecretValue(ctx, reader, project.Namespace, githubConfig.PrivateKeySecretRef)
 	if err != nil {
@@ -391,7 +412,7 @@ candidateLoop:
 				return ctrl.Result{}, r.finish(ctx, object, deliveryStateFailed, 0, "pull request delivery does not contain revision metadata")
 			}
 			if candidate.MergeBaseSHA == "" {
-				candidate.MergeBaseSHA, err = installation.ResolveMergeBase(ctx, delivery.Repository.Owner, delivery.Repository.Name, candidate.PullRequest.BaseSHA, candidate.PullRequest.HeadSHA)
+				candidate.MergeBaseSHA, err = delivery.resolveMergeBase(ctx, installation, candidate.PullRequest)
 				if err != nil {
 					return ctrl.Result{}, err
 				}

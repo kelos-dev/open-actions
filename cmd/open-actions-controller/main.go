@@ -234,10 +234,15 @@ func runManager(arguments []string) error {
 	}).SetupWithManager(controllerManager); err != nil {
 		return fmt.Errorf("configure Project controller: %w", err)
 	}
-	if err := (&controller.ScheduleReconciler{
-		Client: controllerManager.GetClient(), APIReader: controllerManager.GetAPIReader(), GitHub: github, Logger: logger,
+	schedules := &controller.ScheduleReconciler{
+		WebhookDisabled:                    webhookDisabled,
+		Client:                             controllerManager.GetClient(),
+		APIReader:                          controllerManager.GetAPIReader(),
+		GitHub:                             github,
+		Logger:                             logger,
 		WorkflowRunTTLSecondsAfterFinished: workflowRunTTLSecondsAfterFinished,
-	}).SetupWithManager(controllerManager); err != nil {
+	}
+	if err := schedules.SetupWithManager(controllerManager); err != nil {
 		return fmt.Errorf("configure workflow schedule controller: %w", err)
 	}
 	if err := (&controller.WorkflowRunReconciler{
@@ -291,6 +296,7 @@ func runManager(arguments []string) error {
 		}
 	} else {
 		if err := (&githubwebhook.DeliveryReconciler{
+			InvalidateSchedules:                schedules.InvalidateSchedules,
 			Client:                             controllerManager.GetClient(),
 			APIReader:                          controllerManager.GetAPIReader(),
 			GitHub:                             github,

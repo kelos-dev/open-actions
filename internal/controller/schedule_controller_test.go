@@ -21,6 +21,7 @@ import (
 
 	actionsv1alpha1 "github.com/kelos-dev/open-actions/api/v1alpha1"
 	githubclient "github.com/kelos-dev/open-actions/internal/github"
+	"github.com/kelos-dev/open-actions/internal/workflow"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -31,11 +32,6 @@ import (
 )
 
 func TestScheduleReconcilerCreatesOneRunPerDueMinute(t *testing.T) {
-	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	privateKeyData := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(privateKey)})
 	revision := strings.Repeat("a", 40)
 	workflowPath := ".open-actions/workflows/refresh.yaml"
 	invalidWorkflowPath := ".open-actions/workflows/invalid.yaml"
@@ -109,36 +105,8 @@ func TestScheduleReconcilerCreatesOneRunPerDueMinute(t *testing.T) {
 	}))
 	defer server.Close()
 
-	scheme := runtime.NewScheme()
-	if err := actionsv1alpha1.AddToScheme(scheme); err != nil {
-		t.Fatal(err)
-	}
-	if err := corev1.AddToScheme(scheme); err != nil {
-		t.Fatal(err)
-	}
-	project := &actionsv1alpha1.Project{
-		ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: "default", UID: "project-uid", Generation: 1},
-		Spec: actionsv1alpha1.ProjectSpec{
-			Source: actionsv1alpha1.ProjectSource{Type: actionsv1alpha1.SourceTypeGitHub, GitHub: &actionsv1alpha1.GitHubAppConfiguration{
-				AppID: 7, InstallationID: 42,
-				PrivateKeySecretRef: corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "github"}, Key: "private-key"},
-			}},
-		},
-		Status: actionsv1alpha1.ProjectStatus{Conditions: []metav1.Condition{{
-			Type: actionsv1alpha1.ProjectConditionConfigured, Status: metav1.ConditionTrue, ObservedGeneration: 1,
-		}}},
-	}
-	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "github", Namespace: "default"}, Data: map[string][]byte{"private-key": privateKeyData}}
-	clusterClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(project, secret).Build()
-	github, err := githubclient.NewClient(server.URL, server.Client())
-	if err != nil {
-		t.Fatal(err)
-	}
-	reconciler := &ScheduleReconciler{
-		Client: clusterClient, APIReader: clusterClient, GitHub: github, Logger: slog.Default(),
-		WorkflowRunTTLSecondsAfterFinished: pointerTo(int32(604800)),
-		Now:                                func() time.Time { return time.Date(2026, 8, 10, 6, 0, 30, 0, time.UTC) },
-	}
+	reconciler, project := newScheduleTest(t, server)
+	clusterClient := reconciler.Client
 	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(project)}
 	for range 2 {
 		result, err := reconciler.Reconcile(context.Background(), request)
@@ -214,5 +182,271 @@ func TestScheduleRepositoryRetryClassification(t *testing.T) {
 	}
 	if retryScheduleRepository(permanentScheduleRepositoryError(errors.New("invalid repository"))) {
 		t.Fatal("permanent repository error was retried")
+	}
+}
+
+func newScheduleTest(t *testing.T, server *httptest.Server) (*ScheduleReconciler, *actionsv1alpha1.Project) {
+	t.Helper()
+	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privateKeyData := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(privateKey)})
+	scheme := runtime.NewScheme()
+	if err := actionsv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	project := &actionsv1alpha1.Project{
+		ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: "default", UID: "project-uid", Generation: 1},
+		Spec: actionsv1alpha1.ProjectSpec{
+			Source: actionsv1alpha1.ProjectSource{Type: actionsv1alpha1.SourceTypeGitHub, GitHub: &actionsv1alpha1.GitHubAppConfiguration{
+				AppID: 7, InstallationID: 42,
+				PrivateKeySecretRef: corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "github"}, Key: "private-key"},
+			}},
+		},
+		Status: actionsv1alpha1.ProjectStatus{Conditions: []metav1.Condition{{
+			Type: actionsv1alpha1.ProjectConditionConfigured, Status: metav1.ConditionTrue, ObservedGeneration: 1,
+		}}},
+	}
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "github", Namespace: "default"}, Data: map[string][]byte{"private-key": privateKeyData}}
+	clusterClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(project, secret).Build()
+	github, err := githubclient.NewClient(server.URL, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	reconciler := &ScheduleReconciler{
+		Client: clusterClient, APIReader: clusterClient, GitHub: github, Logger: slog.Default(),
+		WorkflowRunTTLSecondsAfterFinished: pointerTo(int32(604800)),
+		Now:                                func() time.Time { return time.Date(2026, 8, 10, 6, 0, 30, 0, time.UTC) },
+	}
+	return reconciler, project
+}
+
+// Scheduled workflows run on the latest commit on the default branch.
+// https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onschedule
+func TestScheduleDiscoveryAndDueMinuteRefresh(t *testing.T) {
+	var requests, lists, heads atomic.Int32
+	var removed atomic.Bool
+	revision := func(n int32) string { return fmt.Sprintf("%040x", n) }
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		requests.Add(1)
+		const repository = `{"id":1,"name":"example","owner":{"login":"acme"},"default_branch":"main","pushed_at":"2026-08-10T05:59:00Z"}`
+		switch req.URL.Path {
+		case "/app/installations/42/access_tokens":
+			fmt.Fprint(w, `{"token":"token"}`)
+		case "/installation/repositories":
+			lists.Add(1)
+			if removed.Load() {
+				fmt.Fprint(w, `{"total_count":0,"repositories":[]}`)
+				return
+			}
+			current := repository
+			if heads.Load() >= 2 {
+				current = strings.Replace(repository, "main", "stable", 1)
+			}
+			fmt.Fprintf(w, `{"total_count":1,"repositories":[%s]}`, current)
+		case "/repos/acme/example":
+			if heads.Load() >= 2 {
+				fmt.Fprint(w, strings.Replace(repository, "main", "stable", 1))
+				return
+			}
+			fmt.Fprint(w, repository)
+		case "/repos/acme/example/commits":
+			n := heads.Add(1)
+			want := "main"
+			if n >= 3 {
+				want = "stable"
+			}
+			if got := req.URL.Query().Get("sha"); got != want {
+				t.Errorf("resolved %q, want %q", got, want)
+			}
+			fmt.Fprintf(w, `[{"sha":%q}]`, revision(n))
+		case "/repos/acme/example/contents/.open-actions/workflows":
+			if ref := req.URL.Query().Get("ref"); ref == revision(1) || ref == revision(4) {
+				w.WriteHeader(http.StatusNotFound)
+				fmt.Fprint(w, `{"message":"Not Found"}`)
+				return
+			}
+			fmt.Fprint(w, `[{"path":".open-actions/workflows/ci.yml","type":"file"}]`)
+		case "/repos/acme/example/contents/.open-actions/workflows/ci.yml":
+			data := "on:\n  schedule:\n    - cron: '*/5 * * * *'\njobs:\n  ci:\n    runs-on: ubuntu-latest\n    steps:\n      - run: make test\n"
+			fmt.Fprintf(w, `{"encoding":"base64","content":%q}`, base64.StdEncoding.EncodeToString([]byte(data)))
+		default:
+			t.Errorf("unexpected request %s", req.URL)
+			http.NotFound(w, req)
+		}
+	}))
+	defer server.Close()
+	r, project := newScheduleTest(t, server)
+	reconcile := func(minute int) {
+		t.Helper()
+		r.Now = func() time.Time { return time.Date(2026, 8, 10, 6, minute, 0, 0, time.UTC) }
+		result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(project)})
+		if err != nil || result.RequeueAfter != time.Minute {
+			t.Fatalf("minute %d: result=%v err=%v", minute, result, err)
+		}
+	}
+	reconcile(0)
+	initial := requests.Load()
+	r.InvalidateSchedules(project, 1, "refs/heads/feature")
+	reconcile(1)
+	if requests.Load() != initial || lists.Load() != 1 || heads.Load() != 1 {
+		t.Fatalf("idle minute made %d requests, lists=%d heads=%d", requests.Load()-initial, lists.Load(), heads.Load())
+	}
+	r.InvalidateSchedules(project, 1, "refs/heads/main")
+	r.InvalidateSchedules(project, 1, "refs/heads/feature")
+	reconcile(2)
+	if lists.Load() != 1 || heads.Load() != 2 {
+		t.Fatalf("default branch push: lists=%d heads=%d", lists.Load(), heads.Load())
+	}
+	reconcile(5)
+	reconcile(5)
+	runs := &actionsv1alpha1.WorkflowRunList{}
+	if err := r.List(t.Context(), runs); err != nil {
+		t.Fatal(err)
+	}
+	if lists.Load() != 1 || heads.Load() != 3 || len(runs.Items) != 1 {
+		t.Fatalf("due minute: lists=%d heads=%d runs=%d", lists.Load(), heads.Load(), len(runs.Items))
+	}
+	if got := runs.Items[0].Spec.Source.GitHub.Revision; got.SHA != revision(3) || got.Ref != "refs/heads/stable" {
+		t.Fatalf("scheduled revision = %#v", got)
+	}
+	reconcile(10)
+	if err := r.List(t.Context(), runs); err != nil {
+		t.Fatal(err)
+	}
+	if heads.Load() != 4 || len(runs.Items) != 1 {
+		t.Fatalf("removed workflow: heads=%d runs=%d", heads.Load(), len(runs.Items))
+	}
+	removed.Store(true)
+	r.InvalidateSchedules(project, 0, "")
+	reconcile(11)
+	if lists.Load() != 3 {
+		t.Fatalf("membership change: lists=%d", lists.Load())
+	}
+	r.InvalidateSchedules(project, 1, "refs/heads/stable")
+	reconcile(12)
+	reconcile(27)
+	if lists.Load() != 5 || heads.Load() != 4 {
+		t.Fatalf("periodic refresh with repository removed: lists=%d heads=%d", lists.Load(), heads.Load())
+	}
+}
+
+func TestScheduleDiscoveryWithoutWebhooks(t *testing.T) {
+	var lists atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/app/installations/42/access_tokens":
+			fmt.Fprint(w, `{"token":"token"}`)
+		case "/installation/repositories":
+			lists.Add(1)
+			fmt.Fprint(w, `{"total_count":0,"repositories":[]}`)
+		default:
+			http.NotFound(w, req)
+		}
+	}))
+	defer server.Close()
+	r, project := newScheduleTest(t, server)
+	r.WebhookDisabled = true
+	for minute := range 2 {
+		r.Now = func() time.Time { return time.Date(2026, 8, 10, 6, minute, 0, 0, time.UTC) }
+		if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(project)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if lists.Load() != 2 {
+		t.Fatalf("repository list calls = %d, want 2", lists.Load())
+	}
+}
+
+func TestDueScheduleChecksRepositoryMetadata(t *testing.T) {
+	const repo = `{"id":1,"name":"example","owner":{"login":"acme"},"default_branch":"main","pushed_at":"2026-08-10T05:00:00Z"}`
+	for _, tc := range []struct {
+		name     string
+		response string
+		wantPath string
+	}{
+		{name: "renamed", response: strings.NewReplacer("acme", "other", "example", "renamed").Replace(repo), wantPath: "/repos/other/renamed/commits"},
+		{name: "removed"},
+		{name: "name reused", response: strings.Replace(repo, `"id":1`, `"id":2`, 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var lists, lookups atomic.Int32
+			revision := strings.Repeat("a", 40)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				switch req.URL.Path {
+				case "/app/installations/42/access_tokens":
+					fmt.Fprint(w, `{"token":"token"}`)
+				case "/installation/repositories":
+					lists.Add(1)
+					fmt.Fprint(w, `{"total_count":0,"repositories":[]}`)
+				case tc.wantPath:
+					fmt.Fprintf(w, `[{"sha":%q}]`, revision)
+				case "/repos/acme/example":
+					lookups.Add(1)
+					if tc.response == "" {
+						http.NotFound(w, req)
+					} else {
+						fmt.Fprint(w, tc.response)
+					}
+				default:
+					t.Errorf("unexpected request %s", req.URL)
+					http.NotFound(w, req)
+				}
+			}))
+			defer server.Close()
+			r, project := newScheduleTest(t, server)
+			var repository githubclient.Repository
+			if err := json.Unmarshal([]byte(repo), &repository); err != nil {
+				t.Fatal(err)
+			}
+			const expression = "0 6 * * *"
+			cron, err := workflow.ParseCron(expression)
+			if err != nil {
+				t.Fatal(err)
+			}
+			state := r.projectSchedules(project)
+			state.refreshAt = r.now().Add(time.Minute)
+			state.repositories = []scheduleCacheEntry{{
+				Repository: repository, Revision: revision, CheckedAt: r.now().Add(-time.Minute),
+				Workflows: []scheduledWorkflow{{Path: ".open-actions/workflows/ci.yml", Triggers: []scheduledTrigger{{Expression: expression, Schedule: cron}}}},
+			}}
+			request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(project)}
+			result, err := r.Reconcile(t.Context(), request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantPath == "" {
+				if result.RequeueAfter != scheduleFailureRetry || lists.Load() != 0 {
+					t.Fatalf("expected retry after missing repository, got %v and %d lists", result, lists.Load())
+				}
+				if _, err := r.Reconcile(t.Context(), request); err != nil {
+					t.Fatal(err)
+				}
+			}
+			runs := &actionsv1alpha1.WorkflowRunList{}
+			if err := r.List(t.Context(), runs); err != nil {
+				t.Fatal(err)
+			}
+			if lookups.Load() != 1 {
+				t.Fatalf("repository lookups = %d, want 1", lookups.Load())
+			}
+			if tc.wantPath == "" {
+				if len(runs.Items) != 0 || lists.Load() != 1 {
+					t.Fatalf("unavailable repository: runs=%d lists=%d", len(runs.Items), lists.Load())
+				}
+				return
+			}
+			if len(runs.Items) != 1 {
+				t.Fatalf("runs = %d, want 1", len(runs.Items))
+			}
+			got := runs.Items[0].Spec.Source.GitHub
+			if got.Revision.SHA != revision || got.Repository.Owner != "other" || got.Repository.Name != "renamed" {
+				t.Fatalf("scheduled source = %#v", got)
+			}
+		})
 	}
 }

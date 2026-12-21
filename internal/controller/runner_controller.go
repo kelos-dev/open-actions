@@ -664,17 +664,25 @@ func (r *RunnerReconciler) executeWorkflowJob(ctx context.Context, runnerObject 
 			return false, errors.New("artifact token codec is not configured")
 		}
 		if r.CacheEnabled {
-			repository, err := jobInstallation.GetRepository(ctx, githubSource.Repository.Owner, githubSource.Repository.Name)
+			_, baseRef := githubSourcePullRequestRefs(githubSource)
+			readableBranch := ""
+			switch githubSource.Event.Name {
+			case actionsv1alpha1.GitHubEventNamePush:
+				if branch, ok := strings.CutPrefix(githubSource.Revision.Ref, "refs/heads/"); ok {
+					readableBranch = branch
+				}
+			case actionsv1alpha1.GitHubEventNamePullRequest:
+				if strings.HasPrefix(githubSource.Revision.Ref, "refs/pull/") {
+					readableBranch = baseRef
+				}
+			}
+			repo := githubSource.Repository
+			defaultBranch, err := jobInstallation.JobDefaultBranch(ctx, string(project.UID), repo.ID, repo.Owner, repo.Name, readableBranch)
 			if err != nil {
 				revokeInstallations()
 				return false, fmt.Errorf("resolve cache scopes for WorkflowJob %q: %w", workflowJob.Name, err)
 			}
-			if repository.ID != githubSource.Repository.ID || repository.DefaultBranch == "" {
-				revokeInstallations()
-				return false, fmt.Errorf("resolve cache scopes for WorkflowJob %q: repository identity or default branch is invalid", workflowJob.Name)
-			}
-			_, baseRef := githubSourcePullRequestRefs(githubSource)
-			access := cache.ResolveAccess(string(githubSource.Event.Name), githubSource.Revision.Ref, baseRef, repository.DefaultBranch, decodedPlan.CacheMode)
+			access := cache.ResolveAccess(string(githubSource.Event.Name), githubSource.Revision.Ref, baseRef, defaultBranch, decodedPlan.CacheMode)
 			cacheAccess = &access
 		}
 		attempt := int32(1)

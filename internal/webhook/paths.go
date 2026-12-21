@@ -77,7 +77,7 @@ func (r *DeliveryReconciler) diffFiles(ctx context.Context, installation *github
 		revision.HeadSHA = event.PullRequest.HeadSHA
 		if revision.BaseSHA == "" {
 			var err error
-			revision.BaseSHA, err = installation.ResolveMergeBase(ctx, delivery.Repository.Owner, delivery.Repository.Name, event.PullRequest.BaseSHA, revision.HeadSHA)
+			revision.BaseSHA, err = delivery.resolveMergeBase(ctx, installation, event.PullRequest)
 			if err != nil {
 				return nil, err
 			}

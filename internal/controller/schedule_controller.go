@@ -30,6 +30,7 @@ const (
 	maxScheduledRepositories = 1000
 	maxScheduledWorkflows    = 100
 	scheduleFailureRetry     = 5 * time.Second
+	scheduleRefreshInterval  = 15 * time.Minute
 )
 
 type ScheduleReconciler struct {
@@ -39,24 +40,40 @@ type ScheduleReconciler struct {
 	Logger                             *slog.Logger
 	WorkflowRunTTLSecondsAfterFinished *int32
 	Now                                func() time.Time
+	WebhookDisabled                    bool
 	cacheMutex                         sync.Mutex
-	cache                              map[scheduleCacheKey]scheduleCacheEntry
+	projects                           map[client.ObjectKey]*projectSchedules
 }
 
-type scheduleCacheKey struct {
-	Project      client.ObjectKey
-	RepositoryID int64
+// The controller work queue serializes reconciles per Project. Delivery workers
+// only write invalidations under cacheMutex, including during a GitHub request.
+type projectSchedules struct {
+	uid          string
+	generation   int64
+	listedAt     time.Time
+	refreshAt    time.Time
+	repositories []scheduleCacheEntry
+
+	refresh bool
+	pushes  map[int64]map[string]bool
 }
 
 type scheduleCacheEntry struct {
-	ProjectUID        string
-	WorkflowDirectory string
-	DefaultBranch     string
-	PushedAt          time.Time
-	Revision          string
-	Workflows         []scheduledWorkflow
-	DiscoveryError    string
-	Empty             bool
+	Repository githubclient.Repository
+	Revision   string
+	Workflows  []scheduledWorkflow
+	CheckedAt  time.Time
+}
+
+func (entry scheduleCacheEntry) due(now time.Time) bool {
+	for _, item := range entry.Workflows {
+		for _, trigger := range item.Triggers {
+			if workflow.ScheduleMatches(trigger.Schedule, now) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type scheduleRepositoryError struct {
@@ -97,7 +114,9 @@ func (r *ScheduleReconciler) Reconcile(ctx context.Context, request ctrl.Request
 	project := &actionsv1alpha1.Project{}
 	if err := r.Get(ctx, request.NamespacedName, project); err != nil {
 		if apierrors.IsNotFound(err) {
-			r.clearScheduleCache(request.NamespacedName)
+			r.cacheMutex.Lock()
+			delete(r.projects, request.NamespacedName)
+			r.cacheMutex.Unlock()
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
@@ -106,31 +125,49 @@ func (r *ScheduleReconciler) Reconcile(ctx context.Context, request ctrl.Request
 	if configured == nil || configured.Status != metav1.ConditionTrue || configured.ObservedGeneration != project.Generation {
 		return ctrl.Result{RequeueAfter: r.nextMinute()}, nil
 	}
-	githubConfig := project.Spec.Source.GitHub
-	privateKey, err := secretValue(ctx, r.APIReader, project.Namespace, githubConfig.PrivateKeySecretRef)
-	if err != nil {
-		return ctrl.Result{}, err
+	state := r.projectSchedules(project)
+	installation := sync.OnceValues(func() (*githubclient.InstallationClient, error) {
+		githubConfig := project.Spec.Source.GitHub
+		privateKey, err := secretValue(ctx, r.APIReader, project.Namespace, githubConfig.PrivateKeySecretRef)
+		if err != nil {
+			return nil, err
+		}
+		return r.GitHub.CachedInstallationForAllRepositories(ctx, githubConfig.AppID, githubConfig.InstallationID, privateKey, githubclient.InstallationPermissions{"contents": "read"})
+	})
+	if !now.Before(state.refreshAt) {
+		gh, err := installation()
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		repositories, err := gh.ListRepositories(ctx, maxScheduledRepositories+1)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if len(repositories) > maxScheduledRepositories {
+			return ctrl.Result{}, fmt.Errorf("GitHub App installation contains more than %d repositories; scheduled discovery supports at most %d", maxScheduledRepositories, maxScheduledRepositories)
+		}
+		state.updateRepositories(repositories, now)
+		if r.WebhookDisabled {
+			state.refreshAt = now.Add(time.Minute)
+		}
 	}
-	installation, err := r.GitHub.CachedInstallationForAllRepositories(ctx, githubConfig.AppID, githubConfig.InstallationID, privateKey, githubclient.InstallationPermissions{"contents": "read"})
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	repositories, err := installation.ListRepositories(ctx, maxScheduledRepositories+1)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	if len(repositories) > maxScheduledRepositories {
-		return ctrl.Result{}, fmt.Errorf("GitHub App installation contains more than %d repositories; scheduled discovery supports at most %d", maxScheduledRepositories, maxScheduledRepositories)
-	}
-	r.pruneScheduleCache(project, repositories)
 	created := 0
 	repositoryFailed := false
-	for _, repository := range repositories {
-		count, err := r.reconcileRepository(ctx, project, installation, repository, now)
+	for i := range state.repositories {
+		entry := &state.repositories[i]
+		if !entry.CheckedAt.IsZero() && !entry.due(now) {
+			continue
+		}
+		gh, err := installation()
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		count, err := r.reconcileRepository(ctx, project, gh, entry, state.listedAt.Equal(now), now)
 		if err != nil {
 			if _, limited := githubclient.RetryDelay(err, r.now()); limited {
 				return ctrl.Result{}, err
 			}
+			repository := entry.Repository
 			r.Logger.Warn("skipping repository during scheduled workflow discovery", "repository", repository.Owner.Login+"/"+repository.Name, "error", err)
 			if retryScheduleRepository(err) {
 				repositoryFailed = true
@@ -148,21 +185,138 @@ func (r *ScheduleReconciler) Reconcile(ctx context.Context, request ctrl.Request
 	return r.scheduleRequeue(now), nil
 }
 
-func (r *ScheduleReconciler) reconcileRepository(ctx context.Context, project *actionsv1alpha1.Project, installation *githubclient.InstallationClient, repository githubclient.Repository, now time.Time) (int, error) {
-	if repository.ID < 1 || repository.Owner.Login == "" || repository.Name == "" || repository.DefaultBranch == "" {
-		return 0, permanentScheduleRepositoryError(errors.New("GitHub returned an incomplete installation repository"))
+// InvalidateSchedules marks installation changes or a pushed ref for the next
+// minute. The leader resolves the current head even for out-of-order deliveries.
+func (r *ScheduleReconciler) InvalidateSchedules(project *actionsv1alpha1.Project, repositoryID int64, ref string) {
+	r.cacheMutex.Lock()
+	defer r.cacheMutex.Unlock()
+	state := r.projects[client.ObjectKeyFromObject(project)]
+	if state == nil || state.uid != string(project.UID) {
+		return
 	}
-	revision, scheduledWorkflows, err := r.scheduledWorkflows(ctx, project, installation, repository)
+	if ref == "" {
+		state.refresh = true
+		return
+	}
+	if state.pushes == nil {
+		state.pushes = make(map[int64]map[string]bool)
+	}
+	if state.pushes[repositoryID] == nil {
+		state.pushes[repositoryID] = make(map[string]bool)
+	}
+	state.pushes[repositoryID][ref] = true
+}
+
+func (r *ScheduleReconciler) projectSchedules(project *actionsv1alpha1.Project) *projectSchedules {
+	r.cacheMutex.Lock()
+	defer r.cacheMutex.Unlock()
+	key := client.ObjectKeyFromObject(project)
+	state := r.projects[key]
+	if state == nil || state.uid != string(project.UID) || state.generation != project.Generation {
+		if r.projects == nil {
+			r.projects = make(map[client.ObjectKey]*projectSchedules)
+		}
+		state = &projectSchedules{uid: string(project.UID), generation: project.Generation}
+		r.projects[key] = state
+	}
+	if state.refresh {
+		state.refreshAt = time.Time{}
+		state.refresh = false
+	}
+	if len(state.pushes) > 0 {
+		for i := range state.repositories {
+			entry := &state.repositories[i]
+			repository := entry.Repository
+			if state.pushes[repository.ID]["refs/heads/"+repository.DefaultBranch] {
+				entry.CheckedAt = time.Time{}
+			}
+			delete(state.pushes, repository.ID)
+		}
+		if len(state.pushes) > 0 {
+			state.refreshAt = time.Time{}
+		}
+		state.pushes = nil
+	}
+	return state
+}
+
+func (s *projectSchedules) updateRepositories(repositories []githubclient.Repository, now time.Time) {
+	previous := make(map[int64]scheduleCacheEntry, len(s.repositories))
+	for _, entry := range s.repositories {
+		previous[entry.Repository.ID] = entry
+	}
+	s.repositories = make([]scheduleCacheEntry, len(repositories))
+	for i, repository := range repositories {
+		entry := previous[repository.ID]
+		old := entry.Repository
+		if old.DefaultBranch != repository.DefaultBranch || old.Owner != repository.Owner || old.Name != repository.Name ||
+			!old.PushedAt.Equal(repository.PushedAt) || (repository.PushedAt.IsZero() && entry.Revision != "") {
+			entry.CheckedAt = time.Time{}
+		}
+		entry.Repository = repository
+		s.repositories[i] = entry
+	}
+	s.listedAt = now
+	// Spread installation scans across the interval after the initial discovery.
+	offset := time.Duration(sha256.Sum256([]byte(s.uid))[0]) * time.Minute % scheduleRefreshInterval
+	s.refreshAt = now.Add(-offset).Truncate(scheduleRefreshInterval).Add(scheduleRefreshInterval + offset)
+}
+
+func (r *ScheduleReconciler) refreshSchedule(ctx context.Context, project *actionsv1alpha1.Project, installation *githubclient.InstallationClient, entry *scheduleCacheEntry, listed bool, now time.Time) error {
+	repository := entry.Repository
+	if repository.ID < 1 || repository.Owner.Login == "" || repository.Name == "" || repository.DefaultBranch == "" {
+		return permanentScheduleRepositoryError(errors.New("GitHub returned an incomplete installation repository"))
+	}
+	if !listed {
+		current, err := installation.GetRepository(ctx, repository.Owner.Login, repository.Name)
+		if err != nil {
+			apiError := &githubclient.APIError{}
+			if errors.As(err, &apiError) && apiError.StatusCode == http.StatusNotFound {
+				r.InvalidateSchedules(project, 0, "")
+			}
+			return err
+		}
+		if current.ID != repository.ID || current.Owner.Login == "" || current.Name == "" || current.DefaultBranch == "" {
+			r.InvalidateSchedules(project, 0, "")
+			return fmt.Errorf("invalid identity or default branch for repository %s/%s", repository.Owner.Login, repository.Name)
+		}
+		repository = current
+	}
+	// The push timestamp can be unchanged even when the due workflow was removed.
+	revision, err := installation.ResolveRevision(ctx, repository.Owner.Login, repository.Name, repository.DefaultBranch)
 	if err != nil {
-		return 0, err
+		if emptyRepositoryError(err) {
+			*entry = scheduleCacheEntry{Repository: repository, CheckedAt: now}
+			return nil
+		}
+		return err
+	}
+	if entry.Revision != revision {
+		workflows, err := r.discoverScheduledWorkflows(ctx, project, installation, repository, revision)
+		if err != nil && retryScheduleRepository(err) {
+			return err
+		}
+		*entry = scheduleCacheEntry{Repository: repository, Revision: revision, Workflows: workflows, CheckedAt: now}
+		return err
+	}
+	entry.Repository = repository
+	entry.CheckedAt = now
+	return nil
+}
+
+func (r *ScheduleReconciler) reconcileRepository(ctx context.Context, project *actionsv1alpha1.Project, installation *githubclient.InstallationClient, entry *scheduleCacheEntry, listed bool, now time.Time) (int, error) {
+	if !entry.CheckedAt.Equal(now) {
+		if err := r.refreshSchedule(ctx, project, installation, entry, listed, now); err != nil {
+			return 0, err
+		}
 	}
 	created := 0
-	for _, item := range scheduledWorkflows {
+	for _, item := range entry.Workflows {
 		for _, trigger := range item.Triggers {
 			if !workflow.ScheduleMatches(trigger.Schedule, now) {
 				continue
 			}
-			wasCreated, err := r.createWorkflowRun(ctx, project, repository, item.Path, trigger.Expression, revision, now)
+			wasCreated, err := r.createWorkflowRun(ctx, project, entry.Repository, item.Path, trigger.Expression, entry.Revision, now)
 			if err != nil {
 				return 0, err
 			}
@@ -174,60 +328,12 @@ func (r *ScheduleReconciler) reconcileRepository(ctx context.Context, project *a
 	return created, nil
 }
 
-func (r *ScheduleReconciler) scheduledWorkflows(ctx context.Context, project *actionsv1alpha1.Project, installation *githubclient.InstallationClient, repository githubclient.Repository) (string, []scheduledWorkflow, error) {
-	key := scheduleCacheKey{Project: client.ObjectKeyFromObject(project), RepositoryID: repository.ID}
-	cached, found := r.loadScheduleCache(key)
-	if found && cached.matches(project, repository) && cached.PushedAt.Equal(repository.PushedAt) && (cached.Empty || cached.DiscoveryError != "" || !repository.PushedAt.IsZero()) {
-		if cached.DiscoveryError != "" {
-			return "", nil, permanentScheduleRepositoryError(errors.New(cached.DiscoveryError))
-		}
-		return cached.Revision, cached.Workflows, nil
-	}
-	revision, err := installation.ResolveRevision(ctx, repository.Owner.Login, repository.Name, repository.DefaultBranch)
-	if err != nil {
-		if emptyRepositoryError(err) {
-			r.storeScheduleCache(key, scheduleCacheEntry{
-				ProjectUID: string(project.UID), WorkflowDirectory: project.Spec.EffectiveWorkflowDirectory(),
-				DefaultBranch: repository.DefaultBranch, PushedAt: repository.PushedAt, Empty: true,
-			})
-			return "", nil, nil
-		}
-		return "", nil, err
-	}
-	if found && cached.matches(project, repository) && cached.Revision == revision {
-		cached.PushedAt = repository.PushedAt
-		r.storeScheduleCache(key, cached)
-		return cached.Revision, cached.Workflows, nil
-	}
-	workflows, err := r.discoverScheduledWorkflows(ctx, project, installation, repository, revision)
-	if err != nil {
-		if !retryScheduleRepository(err) {
-			r.storeScheduleCache(key, scheduleCacheEntry{
-				ProjectUID: string(project.UID), WorkflowDirectory: project.Spec.EffectiveWorkflowDirectory(),
-				DefaultBranch: repository.DefaultBranch, PushedAt: repository.PushedAt,
-				Revision: revision, DiscoveryError: err.Error(),
-			})
-		}
-		return "", nil, err
-	}
-	r.storeScheduleCache(key, scheduleCacheEntry{
-		ProjectUID: string(project.UID), WorkflowDirectory: project.Spec.EffectiveWorkflowDirectory(),
-		DefaultBranch: repository.DefaultBranch, PushedAt: repository.PushedAt,
-		Revision: revision, Workflows: workflows,
-	})
-	return revision, workflows, nil
-}
-
 func emptyRepositoryError(err error) bool {
 	apiError := &githubclient.APIError{}
 	if errors.As(err, &apiError) && apiError.StatusCode == http.StatusConflict && strings.EqualFold(strings.TrimSpace(apiError.Message), "Git Repository is empty.") {
 		return true
 	}
 	return strings.Contains(err.Error(), "GitHub returned no commits")
-}
-
-func (entry scheduleCacheEntry) matches(project *actionsv1alpha1.Project, repository githubclient.Repository) bool {
-	return entry.ProjectUID == string(project.UID) && entry.WorkflowDirectory == project.Spec.EffectiveWorkflowDirectory() && entry.DefaultBranch == repository.DefaultBranch
 }
 
 func (r *ScheduleReconciler) discoverScheduledWorkflows(ctx context.Context, project *actionsv1alpha1.Project, installation *githubclient.InstallationClient, repository githubclient.Repository, revision string) ([]scheduledWorkflow, error) {
@@ -277,49 +383,6 @@ func (r *ScheduleReconciler) discoverScheduledWorkflows(ctx context.Context, pro
 		result = append(result, item)
 	}
 	return result, nil
-}
-
-func (r *ScheduleReconciler) loadScheduleCache(key scheduleCacheKey) (scheduleCacheEntry, bool) {
-	r.cacheMutex.Lock()
-	defer r.cacheMutex.Unlock()
-	entry, found := r.cache[key]
-	return entry, found
-}
-
-func (r *ScheduleReconciler) storeScheduleCache(key scheduleCacheKey, entry scheduleCacheEntry) {
-	r.cacheMutex.Lock()
-	defer r.cacheMutex.Unlock()
-	if r.cache == nil {
-		r.cache = map[scheduleCacheKey]scheduleCacheEntry{}
-	}
-	r.cache[key] = entry
-}
-
-func (r *ScheduleReconciler) pruneScheduleCache(project *actionsv1alpha1.Project, repositories []githubclient.Repository) {
-	active := make(map[int64]struct{}, len(repositories))
-	for _, repository := range repositories {
-		active[repository.ID] = struct{}{}
-	}
-	projectKey := client.ObjectKeyFromObject(project)
-	r.cacheMutex.Lock()
-	defer r.cacheMutex.Unlock()
-	for key := range r.cache {
-		if key.Project == projectKey {
-			if _, found := active[key.RepositoryID]; !found {
-				delete(r.cache, key)
-			}
-		}
-	}
-}
-
-func (r *ScheduleReconciler) clearScheduleCache(project client.ObjectKey) {
-	r.cacheMutex.Lock()
-	defer r.cacheMutex.Unlock()
-	for key := range r.cache {
-		if key.Project == project {
-			delete(r.cache, key)
-		}
-	}
 }
 
 func (r *ScheduleReconciler) createWorkflowRun(ctx context.Context, project *actionsv1alpha1.Project, repository githubclient.Repository, workflowPath, schedule, revision string, scheduledAt time.Time) (bool, error) {

@@ -2119,9 +2119,11 @@ func testExecuteWorkflowJobMintsPlannedTokenPermissions(t *testing.T, oidc bool,
 		Permissions  map[string]string
 	}{}
 	revoked := []string{}
+	repositoryCalls := 0
 	tokenExpiresAt := time.Now().Add(tokenLifetime)
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if request.Method == http.MethodGet && request.URL.Path == "/repos/acme/example" {
+			repositoryCalls++
 			_ = json.NewEncoder(writer).Encode(map[string]any{"id": 1, "default_branch": "main"})
 			return
 		}
@@ -2150,7 +2152,11 @@ func testExecuteWorkflowJobMintsPlannedTokenPermissions(t *testing.T, oidc bool,
 			_ = json.NewEncoder(writer).Encode(map[string]any{"token": "action-token", "expires_at": tokenExpiresAt})
 			return
 		}
-		_ = json.NewEncoder(writer).Encode(map[string]any{"token": "job-token", "expires_at": tokenExpiresAt})
+		response := map[string]any{"token": "job-token", "expires_at": tokenExpiresAt}
+		if len(requests) == 1 {
+			response["repositories"] = []any{map[string]any{"id": 1, "name": "example", "owner": map[string]string{"login": "acme"}, "default_branch": "main"}}
+		}
+		_ = json.NewEncoder(writer).Encode(response)
 	}))
 	defer server.Close()
 	github, err := githubclient.NewClient(server.URL, server.Client())
@@ -2273,6 +2279,9 @@ func testExecuteWorkflowJobMintsPlannedTokenPermissions(t *testing.T, oidc bool,
 	if err != nil || terminal {
 		t.Fatalf("executeWorkflowJob() = terminal %v, error %v", terminal, err)
 	}
+	if repositoryCalls != 0 {
+		t.Fatalf("job with complete token metadata made %d repository lookups", repositoryCalls)
+	}
 	if len(requests) != wantRequests || !slices.Equal(requests[0].Repositories, []string{"example"}) ||
 		!maps.Equal(requests[0].Permissions, map[string]string{"issues": "write", "statuses": "read"}) {
 		t.Fatalf("installation token requests = %#v", requests)
@@ -2382,6 +2391,9 @@ func testExecuteWorkflowJobMintsPlannedTokenPermissions(t *testing.T, oidc bool,
 	terminal, err = reconciler.executeWorkflowJob(context.Background(), runnerObject, forkJob, project)
 	if err != nil || terminal {
 		t.Fatalf("fork executeWorkflowJob() = terminal %v, error %v", terminal, err)
+	}
+	if len(cacheModes) > 0 && repositoryCalls != 1 {
+		t.Fatalf("job with missing token metadata made %d repository lookups, want 1", repositoryCalls)
 	}
 	wantForkRequests := forkRequestIndex + 1
 	if wantActionToken {
