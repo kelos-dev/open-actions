@@ -30,6 +30,10 @@ spec:
               app.kubernetes.io/component: controller
       {{- end }}
       serviceAccountName: open-actions-controller
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       securityContext:
         runAsNonRoot: true
         fsGroup: 65532

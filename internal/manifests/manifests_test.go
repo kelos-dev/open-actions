@@ -61,6 +61,30 @@ func TestWorkloadTemplatesUseConfiguredResources(t *testing.T) {
 	}
 }
 
+func TestWorkloadImagePullSecrets(t *testing.T) {
+	chart := Chart()
+	data, err := fs.ReadFile(chart, "values.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"templates/deployment.yaml", "templates/artifact-workload.yaml", "templates/console-deployment.yaml"} {
+		t.Run(path, func(t *testing.T) {
+			var values map[string]any
+			if err := yaml.Unmarshal(data, &values); err != nil {
+				t.Fatal(err)
+			}
+			if got := renderWorkloadPodSpec(t, chart, path, values).ImagePullSecrets; got != nil {
+				t.Fatalf("default imagePullSecrets = %v, want omitted", got)
+			}
+			values["imagePullSecrets"] = []any{map[string]any{"name": "registry"}, map[string]any{"name": "mirror"}}
+			want := []corev1.LocalObjectReference{{Name: "registry"}, {Name: "mirror"}}
+			if got := renderWorkloadPodSpec(t, chart, path, values).ImagePullSecrets; !slices.Equal(got, want) {
+				t.Fatalf("imagePullSecrets = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
 func TestControlPlaneReplicaConfiguration(t *testing.T) {
 	chart := Chart()
 	data, err := fs.ReadFile(chart, "values.yaml")
