@@ -29,7 +29,7 @@
       "additionalProperties": false,
       "if": {"properties": {"githubWebhookEnabled": {"const": false}}},
       "then": {"properties": {"oidc": {"properties": {"issuer": {"const": ""}}}}},
-      "required": ["githubWebhookEnabled", "replicas", "image", "githubAPIURL", "githubServerURL", "actionCloneBaseURL", "maxJobTimeout", "workers", "workflowRunTTLSecondsAfterFinished", "resources"],
+      "required": ["githubWebhookEnabled", "replicas", "image", "githubAPIURL", "githubServerURL", "actionCloneBaseURL", "maxJobTimeout", "workers", "resources"],
       "properties": {
         "replicas": {"type": "integer", "minimum": 1, "maximum": 100},
         "image": {
@@ -156,7 +156,7 @@
         "persistence": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["enabled", "existingClaim", "storageClass", "accessModes", "size"],
+          "required": ["enabled", "existingClaim", "accessModes", "size"],
           "properties": {
             "enabled": {"type": "boolean"},
             "existingClaim": {
@@ -220,10 +220,10 @@
         "service": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["type", "nodePort"],
+          "required": ["type"],
           "allOf": [
             {
-              "if": {"properties": {"nodePort": {"type": "integer"}}},
+              "if": {"required": ["nodePort"], "properties": {"nodePort": {"type": "integer"}}},
               "then": {"properties": {"type": {"enum": ["NodePort", "LoadBalancer"]}}}
             }
           ],
@@ -244,10 +244,10 @@
     "service": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["type", "nodePort"],
+      "required": ["type"],
       "allOf": [
         {
-          "if": {"properties": {"nodePort": {"type": "integer"}}},
+          "if": {"required": ["nodePort"], "properties": {"nodePort": {"type": "integer"}}},
           "then": {"properties": {"type": {"enum": ["NodePort", "LoadBalancer"]}}}
         }
       ],

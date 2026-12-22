@@ -28,7 +28,7 @@ CHART_CRD_DIR := $(CHART_DIR)/files/crds
 CHART_REGISTRY ?= oci://ghcr.io/kelos-dev/charts
 RELEASE_PLATFORMS ?= linux/amd64 linux/arm64 darwin/amd64 darwin/arm64
 
-.PHONY: test-oidc-conformance test-cache-conformance all build fmt generate manifests update verify test image manifest release-binaries release-chart publish-chart test-e2e ginkgo
+.PHONY: test-oidc-conformance test-cache-conformance all build fmt generate manifests update verify verify-chart test image manifest release-binaries release-chart publish-chart test-e2e ginkgo
 
 all: build
 
@@ -56,6 +56,10 @@ verify:
 	$(CONTROLLER_GEN) object paths=./api/...
 	$(MAKE) manifests
 	git diff --exit-code -- api/v1alpha1/zz_generated.deepcopy.go $(CHART_CRD_DIR)
+	$(MAKE) verify-chart
+	go vet ./...
+
+verify-chart:
 	$(HELM) lint $(CHART_DIR)
 	@set -e; \
 		rendered=$$(mktemp); \
@@ -116,11 +120,16 @@ verify:
 		exit 1; \
 	fi
 	$(HELM) template open-actions $(CHART_DIR) --namespace open-actions-system --set service.type=NodePort --set service.nodePort=30082 >/dev/null
+	$(HELM) template open-actions $(CHART_DIR) --namespace open-actions-system --set service.type=LoadBalancer --set console.service.type=LoadBalancer >/dev/null
+	$(HELM) template open-actions $(CHART_DIR) --namespace open-actions-system --set service.type=LoadBalancer --set service.nodePort=30082 --set console.service.type=LoadBalancer --set console.service.nodePort=30083 >/dev/null
 	@if $(HELM) template open-actions $(CHART_DIR) --namespace open-actions-system --set service.type=ClusterIP --set service.nodePort=30082 >/dev/null 2>&1; then \
 		echo "Helm accepted service.nodePort for a ClusterIP Service" >&2; \
 		exit 1; \
 	fi
-	go vet ./...
+	@if $(HELM) template open-actions $(CHART_DIR) --namespace open-actions-system --set console.service.type=ClusterIP --set console.service.nodePort=30083 >/dev/null 2>&1; then \
+		echo "Helm accepted console.service.nodePort for a ClusterIP Service" >&2; \
+		exit 1; \
+	fi
 
 test:
 	CGO_ENABLED=$(if $(findstring -race,$(TEST_FLAGS)),1,$(shell go env CGO_ENABLED)) go test $(TEST_FLAGS) $(TEST_PACKAGES)
