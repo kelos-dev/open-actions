@@ -1,4 +1,5 @@
 namespaceScoped: false
+imagePullSecrets: []
 
 controller:
   githubWebhookEnabled: true

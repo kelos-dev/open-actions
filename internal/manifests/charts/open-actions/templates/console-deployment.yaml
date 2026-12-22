@@ -31,6 +31,10 @@ spec:
               app.kubernetes.io/component: console
       {{- end }}
       serviceAccountName: open-actions-console
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       securityContext:
         runAsNonRoot: true
         seccompProfile:

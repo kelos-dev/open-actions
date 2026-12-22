@@ -77,6 +77,11 @@ verify-chart:
 		echo "Helm accepted a non-string container resource quantity" >&2; \
 		exit 1; \
 	fi
+	$(HELM) template open-actions $(CHART_DIR) --namespace team-ci --set 'imagePullSecrets[0].name=registry-credentials' >/dev/null
+	@if $(HELM) template open-actions $(CHART_DIR) --set 'imagePullSecrets[0].name=invalid/name' >/dev/null 2>&1; then \
+		echo "Helm accepted an invalid image pull Secret name" >&2; \
+		exit 1; \
+	fi
 	$(HELM) template open-actions $(CHART_DIR) --namespace open-actions-system --set console.publicURL=https://actions.example >/dev/null
 	$(HELM) template open-actions $(CHART_DIR) --namespace open-actions-system --set console.allowAnonymousWorkflowRuns=true >/dev/null
 	$(HELM) template open-actions $(CHART_DIR) --namespace open-actions-system --set console.allowAnonymousWorkflowRuns=null >/dev/null

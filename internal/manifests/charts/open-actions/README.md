@@ -17,6 +17,16 @@ this mode with `open-actions install --namespace NAME`. See the
 [single-namespace installation guide](../../../../README.md#install-in-one-existing-namespace)
 for minimal schemas and operation without GitHub webhooks.
 
+To pull the controller, artifact server, and Console images from private
+registries, reference existing pull Secrets in the release namespace.
+
+```yaml
+imagePullSecrets:
+  - name: registry-credentials
+```
+
+Configure runner Pods separately with `Runner.spec.execution.imagePullSecrets`.
+
 The default Console URL supports access through `kubectl port-forward
 service/open-actions-console 8080:80 --namespace open-actions-system`. Set
 `console.publicURL` to the public HTTPS origin when exposing the Service. The
@@ -150,6 +160,7 @@ controller:
 | Value | Default | Description |
 | --- | --- | --- |
 | `namespaceScoped` | `false` | Use only the release namespace and externally managed CRDs |
+| `imagePullSecrets` | `[]` | Pull Secret references for the controller, artifact server, and Console Pods |
 | `controller.githubWebhookEnabled` | `true` | Run the GitHub webhook listener and delivery controller and create the webhook Service |
 | `controller.replicas` | `1` | Controller replica count |
 | `controller.image.repository` | `ghcr.io/kelos-dev/open-actions-controller` | Controller image repository |
