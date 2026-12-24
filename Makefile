@@ -71,6 +71,28 @@ verify-chart:
 			echo "Unexpected resource in namespace-scoped installation" >&2; \
 			exit 1; \
 		fi
+	@set -e; \
+		stage=$$(mktemp -d); \
+		trap 'rm -rf "$$stage"' EXIT; \
+		parent="$$stage/parent"; \
+		mkdir -p "$$parent/charts"; \
+		printf '%s\n' 'apiVersion: v2' 'name: parent' 'version: 0.1.0' \
+			'dependencies:' '  - name: open-actions' '    version: "*"' >"$$parent/Chart.yaml"; \
+		cp -R $(CHART_DIR) "$$parent/charts/"; \
+		$(HELM) template parent "$$parent" >"$$stage/rendered"; \
+		grep -q '^kind: ClusterRole$$' "$$stage/rendered"; \
+		$(HELM) template parent "$$parent" --namespace team-ci --set global.imageRegistry=registry.example \
+			--set open-actions.namespaceScoped=true --set 'open-actions.imagePullSecrets[0].name=registry-credentials' >"$$stage/rendered"; \
+		grep -q '^kind: Role$$' "$$stage/rendered"; \
+		grep -q '^ *- name: registry-credentials$$' "$$stage/rendered"; \
+		if $(HELM) template parent "$$parent" --set open-actions.namespaceScope=true >/dev/null 2>&1; then \
+			echo "Helm accepted an unknown Open Actions subchart value" >&2; \
+			exit 1; \
+		fi
+	@if $(HELM) template open-actions $(CHART_DIR) --set global=invalid >/dev/null 2>&1; then \
+		echo "Helm accepted a non-object global value" >&2; \
+		exit 1; \
+	fi
 	$(HELM) template open-actions $(CHART_DIR) --namespace open-actions-system --values config/e2e/values.yaml >/dev/null
 	$(HELM) template open-actions $(CHART_DIR) --namespace open-actions-system --set-string controller.resources.requests.cpu=125m --set-string artifacts.resources.limits.memory=512Mi --set-string console.resources.limits.cpu=2 >/dev/null
 	@if $(HELM) template open-actions $(CHART_DIR) --namespace open-actions-system --set console.resources.limits.cpu=2 >/dev/null 2>&1; then \

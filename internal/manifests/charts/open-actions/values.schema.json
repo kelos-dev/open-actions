@@ -23,6 +23,7 @@
     }
   },
   "properties": {
+    "global": {"type": "object"},
     "namespaceScoped": {"type": "boolean"},
     "imagePullSecrets": {
       "type": "array",

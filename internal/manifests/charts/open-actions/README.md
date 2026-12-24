@@ -10,6 +10,10 @@ By default the chart installs the controller, artifact service, Console, and the
 CRDs carry the `helm.sh/resource-policy: keep` annotation so uninstalling the
 release does not delete Open Actions resources.
 
+When using Open Actions as a dependency, set values under `open-actions` in
+the parent chart, for example `open-actions.imagePullSecrets`. The chart
+accepts Helm's `global` object but ignores its contents.
+
 Set `namespaceScoped=true` to use an existing release namespace with
 platform-managed CRDs. The chart then omits CRDs, uses Roles and RoleBindings,
 and scopes the controller and Console to that namespace. The CLI enables
