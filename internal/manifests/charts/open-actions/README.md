@@ -21,6 +21,12 @@ this mode with `open-actions install --namespace NAME`. See the
 [single-namespace installation guide](../../../../README.md#install-in-one-existing-namespace)
 for minimal schemas and operation without GitHub webhooks.
 
+The controller records Kubernetes Events by default. Set
+`controller.eventsEnabled=false` to disable warning and leader election Events
+and omit the `create` and `patch` permissions for Events in both the core and
+`events.k8s.io` API groups from the Role or ClusterRole. Leader election still
+uses a Lease. GitHub webhooks and workflow triggers are unaffected.
+
 To pull the controller, artifact server, and Console images from private
 registries, reference existing pull Secrets in the release namespace.
 
@@ -166,6 +172,7 @@ controller:
 | `namespaceScoped` | `false` | Use only the release namespace and externally managed CRDs |
 | `imagePullSecrets` | `[]` | Pull Secret references for the controller, artifact server, and Console Pods |
 | `controller.githubWebhookEnabled` | `true` | Run the GitHub webhook listener and delivery controller and create the webhook Service |
+| `controller.eventsEnabled` | `true` | Record Kubernetes Events and grant the controller permission to create and patch them |
 | `controller.replicas` | `1` | Controller replica count |
 | `controller.image.repository` | `ghcr.io/kelos-dev/open-actions-controller` | Controller image repository |
 | `controller.image.tag` | `latest` | Controller image tag |

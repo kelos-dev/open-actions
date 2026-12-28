@@ -52,6 +52,13 @@ This limits Project installation ownership checks, workflow discovery, and
 Console access to the selected namespace. Leader election uses a Lease there.
 Use separate GitHub App installations for independent control planes.
 
+`controller.eventsEnabled` defaults to `true`. Set it to `false` to pass
+`--events-enabled=false` to the controller and omit the `create` and `patch`
+permissions for Events in the core and `events.k8s.io` API groups from the
+Role or ClusterRole. This disables Kubernetes warning and leader election
+Events. Lease-based leader election, status conditions, logs, GitHub webhooks,
+and workflow triggers are unaffected.
+
 `controller.githubWebhookEnabled` defaults to `true`. Set it to `false` to
 omit the GitHub webhook Service and pass `--webhook-bind-address=0`. This
 disables the listener and delivery processing, including queued deliveries.
@@ -605,9 +612,9 @@ job's Console output when the Console URL is configured. Workflow and job names
 must produce unique contexts, ignoring case, among workflow files that can
 report the same commit because the commit-status API does not provide GitHub
 Actions' separate check suites. Otherwise their statuses share a context and
-can overwrite each other. The controller records a
-`GitHubStatusContextCollision` Warning event on the WorkflowRun when it detects
-this configuration.
+can overwrite each other. The controller reports this collision only through a
+`GitHubStatusContextCollision` Warning Event on the WorkflowRun. Disabling
+Kubernetes Events removes this warning.
 
 In `Job` mode, if validation fails before any jobs are created, the WorkflowRun
 publishes a `failure` status with description
@@ -1548,9 +1555,9 @@ CLI show the job as queued until the runner container starts and
 `status.startTime` is recorded. Queue and startup metrics use the assignment time
 independently of Pod scheduling.
 
-When the controller reports a Project, Runner, WorkflowRun, or WorkflowJob
-failure, it emits a Kubernetes Warning Event with the condition's reason and
-message. Reconciliation of an unchanged condition does not emit another Event.
+With Kubernetes Events enabled, the controller emits a Warning Event for a
+Project, Runner, WorkflowRun, or WorkflowJob failure with the condition's reason
+and message. Reconciliation of an unchanged condition does not emit another Event.
 
 ### Resource metadata
 

@@ -28,11 +28,15 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/selection"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/events"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
+	"sigs.k8s.io/controller-runtime/pkg/leaderelection"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	controllermetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -116,6 +120,7 @@ func runManager(arguments []string) error {
 	})
 	workers := flags.Int("workers", 4, "Maximum concurrent reconciliations per controller")
 	leaderElection := flags.Bool("leader-elect", false, "Use leader election for the controller manager")
+	eventsEnabled := flags.Bool("events-enabled", true, "Record Kubernetes Events for reconciliation and leader election")
 	if err := flags.Parse(arguments); err != nil {
 		return err
 	}
@@ -201,7 +206,7 @@ func runManager(arguments []string) error {
 	if err != nil {
 		return fmt.Errorf("load Kubernetes configuration: %w", err)
 	}
-	controllerManager, err := ctrl.NewManager(configuration, ctrl.Options{
+	controllerManager, err := newControllerManager(configuration, ctrl.Options{
 		Controller: config.Controller{MaxConcurrentReconciles: *workers},
 		Scheme:     scheme,
 		Cache:      controllerCacheOptions(*watchNamespace),
@@ -213,7 +218,7 @@ func runManager(arguments []string) error {
 		LeaderElection:          *leaderElection,
 		LeaderElectionID:        "open-actions.actions.kelos.dev",
 		LeaderElectionNamespace: *watchNamespace,
-	})
+	}, *eventsEnabled)
 	if err != nil {
 		return fmt.Errorf("create controller manager: %w", err)
 	}
@@ -340,6 +345,40 @@ func runManager(arguments []string) error {
 	}
 	logger.Info("starting Open Actions controller")
 	return controllerManager.Start(ctrl.SetupSignalHandler())
+}
+
+type managerWithoutEvents struct{ ctrl.Manager }
+
+func (managerWithoutEvents) GetEventRecorder(string) events.EventRecorder    { return nil }
+func (managerWithoutEvents) GetEventRecorderFor(string) record.EventRecorder { return nil }
+
+func newControllerManager(configuration *rest.Config, options ctrl.Options, eventsEnabled bool) (ctrl.Manager, error) {
+	if eventsEnabled {
+		return ctrl.NewManager(configuration, options)
+	}
+
+	// The manager creates a separate recorder for leader election. Build the
+	// same Lease lock with recording disabled and the default renewal timeout.
+	if options.LeaderElection {
+		if options.RenewDeadline == nil {
+			options.RenewDeadline = new(10 * time.Second)
+		}
+		lock, err := leaderelection.NewResourceLock(rest.CopyConfig(configuration), managerWithoutEvents{}, leaderelection.Options{
+			LeaderElection:          true,
+			LeaderElectionID:        options.LeaderElectionID,
+			LeaderElectionNamespace: options.LeaderElectionNamespace,
+			RenewDeadline:           *options.RenewDeadline,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("create leader election lock %q: %w", options.LeaderElectionID, err)
+		}
+		options.LeaderElectionResourceLockInterface = lock
+	}
+	manager, err := ctrl.NewManager(configuration, options)
+	if err != nil {
+		return nil, err
+	}
+	return managerWithoutEvents{manager}, nil
 }
 
 func controllerCacheOptions(namespace string) cache.Options {

@@ -18,12 +18,14 @@ rules:
   - apiGroups: [""]
     resources: [configmaps]
     verbs: [get, list, watch, create, update, patch, delete]
+  {{- if ne (index .Values.controller "eventsEnabled") false }}
   - apiGroups: [""]
     resources: [events]
     verbs: [create, patch]
   - apiGroups: [events.k8s.io]
     resources: [events]
     verbs: [create, patch]
+  {{- end }}
   - apiGroups: [""]
     resources: [pods]
     verbs: [get, list]

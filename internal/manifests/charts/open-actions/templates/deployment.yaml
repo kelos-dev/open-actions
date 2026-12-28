@@ -49,6 +49,9 @@ spec:
             - {{ printf "--watch-namespace=%s" .Release.Namespace | quote }}
             {{- end }}
             - --leader-elect=true
+            {{- if eq (index .Values.controller "eventsEnabled") false }}
+            - --events-enabled=false
+            {{- end }}
             {{- if not .Values.controller.githubWebhookEnabled }}
             - --webhook-bind-address=0
             {{- end }}

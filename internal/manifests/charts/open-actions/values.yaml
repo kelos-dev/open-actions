@@ -3,6 +3,7 @@ imagePullSecrets: []
 
 controller:
   githubWebhookEnabled: true
+  eventsEnabled: true
   replicas: 1
   image:
     repository: ghcr.io/kelos-dev/open-actions-controller
