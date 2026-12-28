@@ -301,6 +301,10 @@ Keep the Project, RunnerSet, credentials, and other workflow resources in that
 namespace. Use one controller installation per namespace and avoid overlapping
 it with a cluster-wide controller.
 
+If your namespace does not permit Kubernetes Event writes, add
+`eventsEnabled: false` under `controller` in your values file. This removes
+Event permissions from the Role and keeps Lease-based leader election enabled.
+
 The example disables inbound GitHub webhooks. Leave the GitHub App's webhook
 inactive and supply the App ID, installation ID, and private key as in the
 quickstart. With minimal CRDs, omit `webhookSecretRef` and the webhook secret.

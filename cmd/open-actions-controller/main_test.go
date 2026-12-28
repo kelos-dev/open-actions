@@ -13,8 +13,13 @@ import (
 
 	actionsv1alpha1 "github.com/kelos-dev/open-actions/api/v1alpha1"
 	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/rest/fake"
+	ctrl "sigs.k8s.io/controller-runtime"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 )
 
 func TestRunManagerRejectsInvalidEndpointURLs(t *testing.T) {
@@ -79,6 +84,82 @@ func TestNormalizeActionCloneBaseURL(t *testing.T) {
 			}
 			if got != tt.want {
 				t.Fatalf("normalizeActionCloneBaseURL() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestControllerManagerEventsWithLeaderElection(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		enabled bool
+	}{
+		{name: "enabled", enabled: true},
+		{name: "disabled"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			const leases = "/apis/coordination.k8s.io/v1/namespaces/team-ci/leases"
+			writes := map[string]chan struct{}{
+				"POST " + leases:                make(chan struct{}, 1),
+				"PUT " + leases + "/controller": make(chan struct{}, 1),
+			}
+			if test.enabled {
+				writes["POST /api/v1/namespaces/team-ci/events"] = make(chan struct{}, 1)
+				writes["POST /apis/events.k8s.io/v1/namespaces/team-ci/events"] = make(chan struct{}, 1)
+			}
+			api := fake.CreateHTTPClient(func(r *http.Request) (*http.Response, error) {
+				request := r.Method + " " + r.URL.Path
+				if request == "GET "+leases+"/controller" {
+					return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
+				}
+				observed, allowed := writes[request]
+				if !allowed {
+					t.Errorf("unexpected request: %s", request)
+					return &http.Response{StatusCode: http.StatusForbidden, Body: http.NoBody}, nil
+				}
+				select {
+				case observed <- struct{}{}:
+				default:
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: r.Header, Body: r.Body}, nil
+			})
+			manager, err := newControllerManager(&rest.Config{Host: "https://localhost", Transport: api.Transport}, ctrl.Options{
+				LeaderElection:          true,
+				LeaderElectionID:        "controller",
+				LeaderElectionNamespace: "team-ci",
+				Metrics:                 metricsserver.Options{BindAddress: "0"},
+				HealthProbeBindAddress:  "0",
+			}, test.enabled)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan error, 1)
+			go func() { done <- manager.Start(ctx) }()
+			defer func() {
+				cancel()
+				if err := <-done; err != nil {
+					t.Errorf("manager shutdown: %v", err)
+				}
+			}()
+			waitFor := func(name string, ready <-chan struct{}) {
+				t.Helper()
+				select {
+				case <-ready:
+				case <-time.After(5 * time.Second):
+					t.Fatalf("timed out waiting for %s", name)
+				}
+			}
+			waitFor("election", manager.Elected())
+			recorder := manager.GetEventRecorder("controller")
+			if test.enabled {
+				pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "team-ci"}}
+				recorder.Eventf(pod, nil, corev1.EventTypeWarning, "Failed", "ReportFailure", "failed")
+			} else if recorder != nil || manager.GetEventRecorderFor("controller") != nil {
+				t.Fatal("manager provided a recorder with Events disabled")
+			}
+			for request, observed := range writes {
+				waitFor(request, observed)
 			}
 		})
 	}

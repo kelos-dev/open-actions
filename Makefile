@@ -105,6 +105,11 @@ verify-chart:
 		exit 1; \
 	fi
 	$(HELM) template open-actions $(CHART_DIR) --namespace open-actions-system --set console.publicURL=https://actions.example >/dev/null
+	$(HELM) template open-actions $(CHART_DIR) --namespace team-ci --values config/namespace-scoped.yaml --set controller.eventsEnabled=false >/dev/null
+	@if $(HELM) template open-actions $(CHART_DIR) --set-string controller.eventsEnabled=false >/dev/null 2>&1; then \
+		echo "Helm accepted a non-boolean controller Event setting" >&2; \
+		exit 1; \
+	fi
 	$(HELM) template open-actions $(CHART_DIR) --namespace open-actions-system --set console.allowAnonymousWorkflowRuns=true >/dev/null
 	$(HELM) template open-actions $(CHART_DIR) --namespace open-actions-system --set console.allowAnonymousWorkflowRuns=null >/dev/null
 	@if $(HELM) template open-actions $(CHART_DIR) --namespace open-actions-system --set-string console.allowAnonymousWorkflowRuns=true >/dev/null 2>&1; then \

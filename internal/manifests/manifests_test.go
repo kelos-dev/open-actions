@@ -314,6 +314,73 @@ func TestNamespaceScopedInstallation(t *testing.T) {
 	}
 }
 
+func TestControllerEvents(t *testing.T) {
+	chart := Chart()
+	data, err := fs.ReadFile(chart, "values.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{"Role", "ClusterRole"} {
+		for _, test := range []struct {
+			name     string
+			disabled bool
+		}{
+			{name: "default"},
+			{name: "omitted"},
+			{name: "disabled", disabled: true},
+		} {
+			t.Run(kind+"/"+test.name, func(t *testing.T) {
+				var values map[string]any
+				if err := yaml.Unmarshal(data, &values); err != nil {
+					t.Fatal(err)
+				}
+				values["namespaceScoped"] = kind == "Role"
+				controller := values["controller"].(map[string]any)
+				if test.disabled {
+					controller["eventsEnabled"] = false
+				} else if test.name == "omitted" {
+					delete(controller, "eventsEnabled")
+				}
+				args := renderWorkloadPodSpec(t, chart, "templates/deployment.yaml", values).Containers[0].Args
+				if slices.Contains(args, "--events-enabled=false") != test.disabled ||
+					!slices.Contains(args, "--leader-elect=true") || slices.Contains(args, "--webhook-bind-address=0") {
+					t.Errorf("unexpected controller arguments: %v", args)
+				}
+				output := renderChartTemplate(t, chart, "templates/rbac.yaml", values)
+				var role rbacv1.Role
+				if err := k8syaml.NewYAMLOrJSONDecoder(bytes.NewReader(output), 4096).Decode(&role); err != nil {
+					t.Fatal(err)
+				}
+				if role.Kind != kind {
+					t.Fatalf("role kind = %s, want %s", role.Kind, kind)
+				}
+				var eventGroups []string
+				for _, rule := range role.Rules {
+					if slices.Contains(rule.Resources, "events") {
+						eventGroups = append(eventGroups, rule.APIGroups...)
+						if !slices.Equal(rule.Verbs, []string{"create", "patch"}) {
+							t.Errorf("unexpected Event permissions: %v", rule)
+						}
+					}
+				}
+				var wantGroups []string
+				if !test.disabled {
+					wantGroups = []string{"", "events.k8s.io"}
+				}
+				if !slices.Equal(eventGroups, wantGroups) {
+					t.Errorf("Event API groups = %q, want %q", eventGroups, wantGroups)
+				}
+				if !slices.ContainsFunc(role.Rules, func(rule rbacv1.PolicyRule) bool {
+					return slices.Contains(rule.APIGroups, "coordination.k8s.io") && slices.Contains(rule.Resources, "leases") &&
+						slices.Contains(rule.Verbs, "create") && slices.Contains(rule.Verbs, "update")
+				}) {
+					t.Error("missing Lease permissions")
+				}
+			})
+		}
+	}
+}
+
 func TestDisabledGitHubWebhook(t *testing.T) {
 	chart := Chart()
 	data, err := fs.ReadFile(chart, "values.yaml")
