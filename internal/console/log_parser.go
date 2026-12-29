@@ -134,11 +134,7 @@ func parseRunnerLog(line string) (runnerLogRecord, bool) {
 func runnerLogEntry(record runnerLogRecord, timestamp string) (logEntry, bool) {
 	switch record.Msg {
 	case "starting workflow step":
-		title := record.Name
-		if record.Step > 0 {
-			title = strconv.Itoa(record.Step) + ". " + title
-		}
-		return logEntry{Kind: "group", Text: title, Time: timestamp, Scope: "workflow"}, true
+		return logEntry{Kind: "group", Text: workflowStepTitle(record), Time: timestamp, Scope: "workflow"}, true
 	case "completed workflow step":
 		return logEntry{Kind: "endgroup", Time: timestamp, Scope: "workflow", Conclusion: "success"}, true
 	case "failed workflow step":
@@ -146,18 +142,7 @@ func runnerLogEntry(record runnerLogRecord, timestamp string) (logEntry, bool) {
 	case "cancelled workflow step":
 		return logEntry{Kind: "endgroup", Time: timestamp, Scope: "workflow", Conclusion: "cancelled"}, true
 	case "skipping workflow step":
-		title := record.Name
-		if record.Step > 0 {
-			if title == "" {
-				title = "step " + strconv.Itoa(record.Step)
-			} else {
-				title = strconv.Itoa(record.Step) + ". " + title
-			}
-		}
-		if title == "" {
-			title = "workflow step"
-		}
-		return logEntry{Kind: "group", Text: title, Time: timestamp, Scope: "workflow", Conclusion: "skipped"}, true
+		return logEntry{Kind: "group", Text: workflowStepTitle(record), Time: timestamp, Scope: "workflow", Conclusion: "skipped"}, true
 	case "starting composite step":
 		title := record.Name
 		if title == "" {
@@ -201,6 +186,19 @@ func runnerLogEntry(record runnerLogRecord, timestamp string) (logEntry, bool) {
 	default:
 		return logEntry{Kind: "runner", Text: text, Time: timestamp}, true
 	}
+}
+
+func workflowStepTitle(record runnerLogRecord) string {
+	if strings.TrimSpace(record.Name) == "" {
+		if record.Step > 0 {
+			return "step " + strconv.Itoa(record.Step)
+		}
+		return "workflow step"
+	}
+	if record.Step > 0 {
+		return strconv.Itoa(record.Step) + ". " + record.Name
+	}
+	return record.Name
 }
 
 func postActionTitle(record runnerLogRecord) string {

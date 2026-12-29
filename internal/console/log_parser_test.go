@@ -104,6 +104,24 @@ func TestActionLogParserHonorsBracketStopCommands(t *testing.T) {
 	}
 }
 
+func TestActionLogParserUnnamedWorkflowSteps(t *testing.T) {
+	parser := &actionLogParser{}
+	for _, test := range []struct {
+		line       string
+		title      string
+		conclusion string
+	}{
+		{`{"level":"INFO","msg":"starting workflow step","open_actions_runner":true,"step":2,"name":""}`, "step 2", ""},
+		{`{"level":"INFO","msg":"skipping workflow step","open_actions_runner":true,"step":3,"name":" "}`, "step 3", "skipped"},
+		{`{"level":"INFO","msg":"starting workflow step","open_actions_runner":true}`, "workflow step", ""},
+	} {
+		entry, visible := parser.parse(test.line)
+		if !visible || entry.Kind != "group" || entry.Scope != "workflow" || entry.Text != test.title || entry.Conclusion != test.conclusion {
+			t.Errorf("parsed %s as %#v, visible = %t", test.line, entry, visible)
+		}
+	}
+}
+
 func TestActionLogParserStructuresRunnerMessages(t *testing.T) {
 	parser := &actionLogParser{}
 	applicationLog := `{"time":"2026-08-10T12:34:55Z","level":"INFO","msg":"completed workflow step"}`

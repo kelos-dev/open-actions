@@ -172,13 +172,7 @@ func (e *Executor) runComposite(ctx context.Context, state *executionState, invo
 		}
 		state.resolvedContent += stepBytes
 		step.Env = mergeEnvironment(invocation.step.Env, step.Env)
-		name := step.Name
-		if name == "" {
-			name = step.Uses
-		}
-		if name == "" {
-			name = fmt.Sprintf("run step %d", index+1)
-		}
+		name := e.stepDisplayName(step.Name, rawStep.Uses, rawStep.Run)
 		e.logger.Info("starting composite step", "action", invocation.step.Uses, "step", index+1, "name", name)
 		var outputs map[string]string
 		cancelledBeforeCommand := ctx.Err() != nil

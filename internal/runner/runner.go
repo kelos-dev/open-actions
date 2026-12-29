@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -568,7 +569,8 @@ func (e *Executor) executePlan(ctx context.Context, plan *Plan, workspace string
 			continue
 		}
 		if !runStep {
-			e.logger.Info("skipping workflow step", "job", plan.JobID, "step", index+1, "name", rawStep.Name)
+			name := e.stepDisplayName(rawStep.Name, rawStep.Uses, rawStep.Run)
+			e.logger.Info("skipping workflow step", "job", plan.JobID, "step", index+1, "name", name)
 			if rawStep.ID != "" {
 				e.recordWorkflowStep(state, rawStep.ID, nil, "skipped", "skipped")
 			}
@@ -599,10 +601,7 @@ func (e *Executor) executePlan(ctx context.Context, plan *Plan, workspace string
 			continue
 		}
 		state.resolvedContent += stepBytes
-		name := step.Name
-		if name == "" {
-			name = step.Uses
-		}
+		name := e.stepDisplayName(step.Name, rawStep.Uses, rawStep.Run)
 		e.logger.Info("starting workflow step", "job", plan.JobID, "step", index+1, "name", name)
 		var outputs map[string]string
 		var stepError error
@@ -656,6 +655,35 @@ func (e *Executor) executePlan(ctx context.Context, plan *Plan, workspace string
 	executionError := errors.Join(executionErrors, postError, outputError)
 	result, resultError := newResult(outputs, executionConclusion(ctx, executionError), resultVersionForPlan(plan.Version))
 	return result, errors.Join(executionError, resultError)
+}
+
+var maskCommandPattern = regexp.MustCompile(`(?i)(::|##\[)add-mask`)
+var commandValuePattern = regexp.MustCompile(`(?i)(::|##\[)(set-output|save-state|set-env|add-path|add-matcher|remove-matcher)|\bGITHUB_(OUTPUT|STATE|ENV|PATH|STEP_SUMMARY)\b`)
+
+func (e *Executor) stepDisplayName(name, uses, rawRun string) string {
+	if strings.TrimSpace(name) != "" {
+		return e.masker.mask(name)
+	}
+	source := uses
+	if source == "" {
+		source = rawRun
+	}
+	source = strings.TrimLeft(source, " \t\r\n")
+	if end := strings.IndexAny(source, "\r\n"); end >= 0 {
+		source = source[:end]
+	}
+	if source == "" {
+		return "Run"
+	}
+	// Headings are logged before the script can register masks or write private command values.
+	if uses == "" && (maskCommandPattern.MatchString(rawRun) || commandValuePattern.MatchString(source)) {
+		return "Run ***"
+	}
+	runes := []rune(e.masker.mask("Run " + source))
+	if len(runes) > workflow.MaxStepNameLength {
+		return string(runes[:workflow.MaxStepNameLength-1]) + "…"
+	}
+	return string(runes)
 }
 
 func resultVersionForPlan(planVersion int) int {

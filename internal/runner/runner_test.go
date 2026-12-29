@@ -2634,6 +2634,79 @@ func TestExecutorSeparatesUnterminatedChildOutputFromRunnerRecords(t *testing.T)
 	}
 }
 
+// GitHub derives these labels in GenerateDisplayName and FormatStepName.
+// https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Worker/ActionRunner.cs#L363-L465
+func TestStepDisplayName(t *testing.T) {
+	executor := testExecutor(t, io.Discard, io.Discard)
+	long := strings.Repeat("界", workflow.MaxStepNameLength-len("Run ")-len("***"))
+	for _, test := range []struct {
+		step Step
+		want string
+	}{
+		{Step{Name: "Check out code", Uses: "actions/checkout@v4"}, "Check out code"},
+		{Step{Uses: "actions/checkout@v4"}, "Run actions/checkout@v4"},
+		{Step{Name: " ", Uses: "./.github/actions/build"}, "Run ./.github/actions/build"},
+		{Step{Run: "make test"}, "Run make test"},
+		{Step{Name: "\t", Run: "\r\n \t echo first\r\necho second"}, "Run echo first"},
+		{Step{Run: " \n "}, "Run"},
+		{Step{Run: long + "界界界界"}, "Run " + long + "界界…"},
+		{Step{Run: long + "installation-token"}, "Run " + long + "***"},
+		{Step{Run: `echo '##[ADD-MASK]private'`}, "Run ***"},
+		{Step{Run: "value=private\necho ::add-mask::$value"}, "Run ***"},
+		{Step{Run: `echo '::set-output name=result::private'`}, "Run ***"},
+		{Step{Run: `echo 'result=private' >> "$GITHUB_OUTPUT"`}, "Run ***"},
+	} {
+		step := test.step
+		if got := executor.stepDisplayName(step.Name, step.Uses, step.Run); got != test.want {
+			t.Errorf("display name for %+v = %q, want %q", step, got, test.want)
+		}
+	}
+}
+
+func TestExecutorLogsWorkflowStepNames(t *testing.T) {
+	var logs bytes.Buffer
+	executor, err := NewExecutor(ExecutorConfig{
+		Logger:      slog.New(slog.NewJSONHandler(&logs, nil)),
+		RunnerName:  "runner-1",
+		GitHubToken: "installation-token",
+		Environment: os.Environ(),
+		Stdout:      io.Discard,
+		Stderr:      io.Discard,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := testPlan()
+	plan.Env = map[string]string{"MESSAGE": "expanded-value"}
+	plan.Steps = []Step{
+		{Name: "Build ${{ github.ref_name }}", Run: "true"},
+		{Run: "echo ${{ env.MESSAGE }}\necho second-line"},
+		{If: "false", Uses: "./setup"},
+		{Run: `echo "::add-mask::runtime-value"`},
+		{Name: "${{ env.MISSING }}", Run: ": runtime-value installation-token\nexit 1"},
+	}
+	err = executor.Execute(context.Background(), plan, t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "step 5 (Run : *** ***)") {
+		t.Fatalf("execution error = %v", err)
+	}
+	for _, expected := range []string{
+		`"step":1,"name":"Build main"`,
+		`"step":2,"name":"Run echo ${{ env.MESSAGE }}"`,
+		`"step":3,"name":"Run ./setup"`,
+		`"step":4,"name":"Run ***"`,
+		`"step":5,"name":"Run : *** ***"`,
+	} {
+		if !strings.Contains(logs.String(), expected) {
+			t.Errorf("missing %s in runner logs: %s", expected, logs.String())
+		}
+	}
+	for _, value := range []string{"expanded-value", "second-line", "runtime-value", "installation-token"} {
+		if strings.Contains(logs.String(), value) || strings.Contains(err.Error(), value) {
+			t.Errorf("step name exposed %q", value)
+		}
+	}
+}
+
 func TestExecutorLogsFailedWorkflowStep(t *testing.T) {
 	var output bytes.Buffer
 	executor, err := NewExecutor(ExecutorConfig{
@@ -2925,6 +2998,9 @@ func TestExecutorMasksContinueOnErrorWarnings(t *testing.T) {
 	}
 	if strings.Contains(logs.String(), "installation-token") || !strings.Contains(logs.String(), "***") {
 		t.Fatalf("warning log = %s", logs.String())
+	}
+	if !strings.Contains(logs.String(), `"step":1,"name":"Run true"`) {
+		t.Fatalf("missing composite step name in logs: %s", logs.String())
 	}
 	warning := strings.Index(logs.String(), `"msg":"composite step failed with continue-on-error"`)
 	completion := strings.Index(logs.String(), `"msg":"completed composite step"`)
