@@ -214,6 +214,16 @@ workflow cannot retain unbounded Console memory. Lines longer than 4,096
 characters initially render as previews; users can expand and collapse the
 complete retained line in place.
 
+Set a step's `name` to choose its log heading. If the name is missing or
+blank, the runner uses `Run` followed by the `uses` reference or the first
+nonblank line of `run`. Generated headings keep expressions like
+`${{ env.MESSAGE }}` unevaluated and are limited to 256 characters after
+masking. To keep command values out of logs, the runner shows `Run ***`
+when the script contains a literal `add-mask` command or the first line
+mentions a command file such as `GITHUB_OUTPUT` or a command such as
+`set-output` or `save-state`. See the [discussion of step label privacy](https://github.com/kelos-dev/open-actions/pull/230).
+For stored workflow log records with a blank name, the Console shows `step N`.
+
 With the artifact service enabled, runners archive masked output during job
 execution. The Console reads both live and completed output from that service,
 so kubelet log rotation and runner Pod deletion do not remove archived output.
