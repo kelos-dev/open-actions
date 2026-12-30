@@ -1197,7 +1197,7 @@ func TestWorkflowRunEventCopiesBoundedMetadata(t *testing.T) {
 	}
 }
 
-func newPullRequestDeliveryTest(t *testing.T, server *httptest.Server, now time.Time) (client.Client, *DeliveryReconciler, *GitHubHandler, *actionsv1alpha1.Project) {
+func newPullRequestDeliveryTest(t *testing.T, server *httptest.Server, now time.Time) (client.WithWatch, *DeliveryReconciler, *GitHubHandler, *actionsv1alpha1.Project) {
 	t.Helper()
 	githubAPI, err := githubclient.NewClient(server.URL, server.Client())
 	if err != nil {

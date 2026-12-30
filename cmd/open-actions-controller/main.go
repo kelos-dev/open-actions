@@ -301,6 +301,7 @@ func runManager(arguments []string) error {
 		}
 	} else {
 		if err := (&githubwebhook.DeliveryReconciler{
+			Namespace:                          *watchNamespace,
 			InvalidateSchedules:                schedules.InvalidateSchedules,
 			Client:                             controllerManager.GetClient(),
 			APIReader:                          controllerManager.GetAPIReader(),

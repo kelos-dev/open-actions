@@ -2783,7 +2783,13 @@ events with action `created`, `deleted`, `edited`, `renamed`, or
 `transferred`. These events refresh scheduled discovery and invalidate cached
 default branches for the Project. They do not trigger workflows.
 
-Queued deliveries are processed asynchronously. Invalid or unsupported workflow
-definitions fail the whole delivery before any `WorkflowRun` resources are
-created. Repeated deliveries with the same signed body are deduplicated for 24
-hours.
+Queued deliveries are processed asynchronously.
+
+Open Actions keeps a delivery record for 24 hours after processing
+finishes to deduplicate retries of the same signed body, even when the delivery
+ID changes. If discovery completes without starting any workflow runs, the
+controller can remove the unused event Secret while keeping the delivery
+record. Deliveries still pending when a controller takes over, or for which
+run creation was attempted, retain their snapshots for the full replay
+window. Snapshots shared by runs and reruns remain available as described in
+[Resource metadata](#resource-metadata).
