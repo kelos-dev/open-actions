@@ -18,6 +18,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -156,5 +157,15 @@ func expectCompletedDelivery(g Gomega, expectedRuns int) {
 	if len(deliveries.Items) == 1 {
 		g.Expect(deliveries.Items[0].Data["state"]).To(Equal("Completed"))
 		g.Expect(deliveries.Items[0].Data["workflowRuns"]).To(Equal(strconv.Itoa(expectedRuns)))
+		if expectedRuns == 0 {
+			var delivery struct {
+				EventSnapshot string `json:"eventSnapshot"`
+			}
+			g.Expect(json.Unmarshal([]byte(deliveries.Items[0].Data["delivery.json"]), &delivery)).To(Succeed())
+			g.Expect(delivery.EventSnapshot).NotTo(BeEmpty())
+			key := client.ObjectKey{Namespace: e2eNamespace, Name: delivery.EventSnapshot}
+			err := clusterClient.Get(context.Background(), key, &corev1.Secret{})
+			g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "get event snapshot %q: %v", key.Name, err)
+		}
 	}
 }

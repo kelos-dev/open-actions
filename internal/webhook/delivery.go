@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	actionsv1alpha1 "github.com/kelos-dev/open-actions/api/v1alpha1"
@@ -27,10 +28,14 @@ import (
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 )
 
@@ -38,6 +43,7 @@ var digestEncoding = base32.StdEncoding.WithPadding(base32.NoPadding)
 
 const (
 	deliveryLabel             = "actions.kelos.dev/webhook-delivery"
+	unclaimedSnapshotLabel    = "actions.kelos.dev/unclaimed-event-snapshot"
 	deliveryDataKey           = "delivery.json"
 	deliveryRevisionKey       = "resolvedRevision"
 	deliveryMergeBaseKey      = "resolvedMergeBase"
@@ -45,6 +51,7 @@ const (
 	deliveryStateKey          = "state"
 	deliveryMessageKey        = "message"
 	deliveryRunCountKey       = "workflowRuns"
+	deliveryUnusedSnapshotKey = "eventSnapshotUnused"
 	deliveryFinishedKey       = "finishedAt"
 	deliveryStateCompleted    = "Completed"
 	deliveryStateFailed       = "Failed"
@@ -113,6 +120,7 @@ func (delivery *queuedDelivery) UnmarshalJSON(data []byte) error {
 
 type DeliveryReconciler struct {
 	client.Client
+	Namespace                          string
 	APIReader                          client.Reader
 	GitHub                             *githubclient.Client
 	GitRepository                      *gitrepository.Client
@@ -123,6 +131,7 @@ type DeliveryReconciler struct {
 	InvalidateSchedules                func(*actionsv1alpha1.Project, int64, string)
 	workflowCacheOnce                  sync.Once
 	workflowCache                      *workflowRevisionCache
+	inheritedDeliveries                atomic.Pointer[sets.Set[types.UID]]
 }
 
 type workflowSelection struct {
@@ -163,6 +172,9 @@ func (h *GitHubHandler) enqueueQueuedDelivery(ctx context.Context, project *acti
 		Namespace: project.Namespace,
 		Labels:    map[string]string{deliveryLabel: "true"},
 	}, Data: map[string]string{deliveryDataKey: string(data)}}
+	if eventSnapshot != nil {
+		object.Labels[unclaimedSnapshotLabel] = "true"
+	}
 	if err := controllerutil.SetControllerReference(project, object, h.Client.Scheme()); err != nil {
 		return err
 	}
@@ -178,7 +190,7 @@ func (h *GitHubHandler) enqueueQueuedDelivery(ctx context.Context, project *acti
 		existingDelivery := queuedDelivery{}
 		decodeErr := json.Unmarshal([]byte(existing.Data[deliveryDataKey]), &existingDelivery)
 		existingDelivery.DeliveryID = delivery.DeliveryID
-		if !metav1.IsControlledBy(existing, project) || decodeErr != nil || !apiequality.Semantic.DeepEqual(existingDelivery, delivery) {
+		if !isWebhookDelivery(existing) || !metav1.IsControlledBy(existing, project) || decodeErr != nil || !apiequality.Semantic.DeepEqual(existingDelivery, delivery) {
 			return apierrors.NewConflict(corev1.Resource("configmaps"), object.Name, errors.New("existing webhook delivery does not match the signed payload"))
 		}
 		stored = existing
@@ -202,13 +214,28 @@ func (h *GitHubHandler) ensureEventSnapshot(ctx context.Context, delivery *corev
 	if err := controllerutil.SetControllerReference(delivery, secret, h.Client.Scheme()); err != nil {
 		return err
 	}
-	if err := h.Client.Create(ctx, secret); err == nil {
-		return nil
-	} else if !apierrors.IsAlreadyExists(err) {
-		return err
+	unused := deliveryHasUnusedSnapshot(delivery)
+	if !unused {
+		if err := h.Client.Create(ctx, secret); err == nil {
+			return nil
+		} else if !apierrors.IsAlreadyExists(err) {
+			return err
+		}
 	}
 	existing := &corev1.Secret{}
-	if err := h.APIReader.Get(ctx, client.ObjectKeyFromObject(secret), existing); err != nil {
+	err := h.APIReader.Get(ctx, client.ObjectKeyFromObject(secret), existing)
+	if apierrors.IsNotFound(err) && !unused {
+		// Cleanup can race the read after an AlreadyExists response.
+		current := &corev1.ConfigMap{}
+		if err := h.APIReader.Get(ctx, client.ObjectKeyFromObject(delivery), current); err != nil {
+			return err
+		}
+		unused = current.UID == delivery.UID && deliveryHasUnusedSnapshot(current)
+	}
+	if err != nil {
+		if unused {
+			return client.IgnoreNotFound(err)
+		}
 		return err
 	}
 	if !metav1.IsControlledBy(existing, delivery) || existing.Immutable == nil || !*existing.Immutable || !bytes.Equal(existing.Data[eventsnapshot.DataKey], data) {
@@ -526,6 +553,15 @@ candidateLoop:
 		seenFiles = candidateSeenFiles
 		workflowJobs = candidateWorkflowJobs
 		selections = append(selections, candidateSelections...)
+	}
+	// A retry can select no workflows after a run was created but before its
+	// owner reference reached the snapshot. Claim it durably before fan-out.
+	if len(selections) > 0 && object.Labels[unclaimedSnapshotLabel] == "true" {
+		before := object.DeepCopy()
+		delete(object.Labels, unclaimedSnapshotLabel)
+		if err := r.Patch(ctx, object, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	for _, selection := range selections {
 		if err := r.createWorkflowRun(ctx, project, &delivery, selection); err != nil {
@@ -895,6 +931,13 @@ func (r *DeliveryReconciler) finish(ctx context.Context, object *corev1.ConfigMa
 	}
 	object.Data[deliveryStateKey] = state
 	object.Data[deliveryRunCountKey] = strconv.Itoa(workflowRuns)
+	if object.Labels[unclaimedSnapshotLabel] == "true" {
+		delete(object.Labels, unclaimedSnapshotLabel)
+		inherited := r.inheritedDeliveries.Load()
+		if state == deliveryStateCompleted && workflowRuns == 0 && inherited != nil && !inherited.Has(object.UID) {
+			object.Data[deliveryUnusedSnapshotKey] = "true"
+		}
+	}
 	if object.Data[deliveryFinishedKey] == "" {
 		object.Data[deliveryFinishedKey] = finishedAt.UTC().Format(time.RFC3339)
 	} else if recorded, err := time.Parse(time.RFC3339, object.Data[deliveryFinishedKey]); err == nil {
@@ -908,7 +951,7 @@ func (r *DeliveryReconciler) finish(ctx context.Context, object *corev1.ConfigMa
 	if apiequality.Semantic.DeepEqual(before.Data, object.Data) {
 		return nil
 	}
-	if err := r.Patch(ctx, object, client.MergeFrom(before)); err != nil {
+	if err := r.Patch(ctx, object, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
 		return err
 	}
 	if r.Metrics != nil && before.Data[deliveryStateKey] == "" && !object.CreationTimestamp.IsZero() {
@@ -934,7 +977,38 @@ func (r *DeliveryReconciler) persistResolvedRevision(ctx context.Context, object
 	if mergeBase != "" {
 		object.Data[deliveryMergeBaseKey] = mergeBase
 	}
-	return r.Patch(ctx, object, client.MergeFrom(before))
+	return r.Patch(ctx, object, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+}
+
+func deliveryHasUnusedSnapshot(object *corev1.ConfigMap) bool {
+	return object.Data[deliveryStateKey] == deliveryStateCompleted &&
+		object.Data[deliveryRunCountKey] == "0" && object.Data[deliveryUnusedSnapshotKey] == "true"
+}
+
+func (r *DeliveryReconciler) releaseUnusedEventSnapshot(ctx context.Context, object *corev1.ConfigMap) error {
+	var delivery queuedDelivery
+	if err := json.Unmarshal([]byte(object.Data[deliveryDataKey]), &delivery); err != nil {
+		return nil
+	}
+	project := metav1.GetControllerOf(object)
+	if project == nil || project.APIVersion != actionsv1alpha1.GroupVersion.String() || project.Kind != "Project" ||
+		project.Name != delivery.ProjectName || string(project.UID) != delivery.ProjectUID ||
+		object.UID == "" || object.Name != "delivery-"+delivery.ReplayID || delivery.EventSnapshot != eventSnapshotName(delivery.ReplayID) {
+		return nil
+	}
+	secret := &corev1.Secret{}
+	key := client.ObjectKey{Namespace: object.Namespace, Name: delivery.EventSnapshot}
+	if err := r.APIReader.Get(ctx, key, secret); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	owner := metav1.GetControllerOf(secret)
+	data := secret.Data[eventsnapshot.DataKey]
+	if len(secret.OwnerReferences) != 1 || owner == nil || owner.APIVersion != "v1" || owner.Kind != "ConfigMap" ||
+		owner.Name != object.Name || owner.UID != object.UID || secret.Immutable == nil || !*secret.Immutable ||
+		len(secret.Data) != 1 || len(data) == 0 || webhookReplayID(data) != delivery.ReplayID {
+		return nil
+	}
+	return client.IgnoreNotFound(r.Delete(ctx, secret, client.Preconditions{UID: &secret.UID, ResourceVersion: &secret.ResourceVersion}))
 }
 
 func (r *DeliveryReconciler) retain(ctx context.Context, object *corev1.ConfigMap) (ctrl.Result, error) {
@@ -944,7 +1018,12 @@ func (r *DeliveryReconciler) retain(ctx context.Context, object *corev1.ConfigMa
 	}
 	remaining := deliveryRetention - r.now().Sub(finishedAt)
 	if remaining <= 0 {
-		return ctrl.Result{}, client.IgnoreNotFound(r.Delete(ctx, object))
+		return ctrl.Result{}, client.IgnoreNotFound(r.Delete(ctx, object, client.Preconditions{UID: &object.UID, ResourceVersion: &object.ResourceVersion}))
+	}
+	if deliveryHasUnusedSnapshot(object) {
+		if err := r.releaseUnusedEventSnapshot(ctx, object); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	if remaining > deliveryRetention {
 		remaining = deliveryRetention
@@ -970,13 +1049,51 @@ func (r *DeliveryReconciler) deliveryAge(object *corev1.ConfigMap) time.Duration
 	return age
 }
 
-func (r *DeliveryReconciler) SetupWithManager(manager ctrl.Manager) error {
+// During a rolling upgrade any replica can accept a delivery. Its previous
+// leader may have created runs without claiming the snapshot. Use a live
+// list at election because the standby's cache can lag behind those writes.
+func (r *DeliveryReconciler) recordInheritedDeliveries(ctx context.Context) error {
+	pending := &metav1.PartialObjectMetadataList{}
+	pending.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("ConfigMapList"))
+	if err := r.APIReader.List(ctx, pending, client.InNamespace(r.Namespace), client.MatchingLabels{unclaimedSnapshotLabel: "true"}); err != nil {
+		r.Logger.Warn("Retaining event snapshots for the full delivery window", "error", err)
+		return nil
+	}
+	inherited := sets.New[types.UID]()
+	for i := range pending.Items {
+		inherited.Insert(pending.Items[i].UID)
+	}
+	r.inheritedDeliveries.Store(&inherited)
+	return nil
+}
+
+func (r *DeliveryReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.GitRepository == nil {
 		return errors.New("Git repository client must be specified")
 	}
-	return ctrl.NewControllerManagedBy(manager).
+	if err := mgr.Add(manager.RunnableFunc(r.recordInheritedDeliveries)); err != nil {
+		return err
+	}
+	return ctrl.NewControllerManagedBy(mgr).
 		For(&corev1.ConfigMap{}, builder.OnlyMetadata, builder.WithPredicates(predicate.NewPredicateFuncs(isWebhookDelivery))).
+		// The receipt can finish before an in-flight webhook request stores the
+		// snapshot. Reuse the Project controller's metadata informer for creates.
+		Owns(&corev1.Secret{}, builder.OnlyMetadata, builder.WithPredicates(predicate.Funcs{
+			CreateFunc:  isDeliverySnapshotCreate,
+			UpdateFunc:  func(event.UpdateEvent) bool { return false },
+			DeleteFunc:  func(event.DeleteEvent) bool { return false },
+			GenericFunc: func(event.GenericEvent) bool { return false },
+		})).
 		Complete(r)
+}
+
+func isDeliverySnapshotCreate(e event.CreateEvent) bool {
+	replayID, ok := strings.CutPrefix(e.Object.GetName(), "event-")
+	if !ok || len(e.Object.GetOwnerReferences()) != 1 {
+		return false
+	}
+	owner := metav1.GetControllerOf(e.Object)
+	return owner != nil && owner.Kind == "ConfigMap" && owner.APIVersion == "v1" && owner.Name == "delivery-"+replayID
 }
 
 func isWebhookDelivery(object client.Object) bool {
