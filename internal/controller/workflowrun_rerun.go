@@ -9,10 +9,6 @@ import (
 
 	actionsv1alpha1 "github.com/kelos-dev/open-actions/api/v1alpha1"
 	"github.com/kelos-dev/open-actions/internal/runner"
-	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 type rerunMatrixJob struct {
@@ -124,20 +120,16 @@ func (r *WorkflowRunReconciler) selectRerunWorkflowPlan(ctx context.Context, run
 }
 
 func (r *WorkflowRunReconciler) rerunMatrixJob(ctx context.Context, run *actionsv1alpha1.WorkflowRun, job *actionsv1alpha1.WorkflowJob) (rerunMatrixJob, error) {
-	configMap := &corev1.ConfigMap{}
-	key := client.ObjectKey{Namespace: job.Namespace, Name: childName(job.Name, "plan")}
-	if err := r.APIReader.Get(ctx, key, configMap); err != nil {
+	_, data, err := readJobPlan(ctx, r.APIReader, job)
+	if err != nil {
 		err = fmt.Errorf("load matrix plan for WorkflowJob %q in WorkflowRun %q: %w", job.Name, run.Name, err)
-		if apierrors.IsNotFound(err) {
+		if jobPlanUnavailable(err) {
 			err = &terminalPlanningError{cause: err}
 		}
 		return rerunMatrixJob{}, err
 	}
-	if !metav1.IsControlledBy(configMap, job) || configMap.Immutable == nil || !*configMap.Immutable {
-		return rerunMatrixJob{}, &terminalPlanningError{cause: fmt.Errorf("matrix plan ConfigMap %q for WorkflowRun %q is not immutable and controlled by WorkflowJob %q", configMap.Name, run.Name, job.Name)}
-	}
 	plan := &runner.Plan{}
-	decoder := json.NewDecoder(strings.NewReader(configMap.Data[jobPlanKey]))
+	decoder := json.NewDecoder(strings.NewReader(data))
 	decoder.UseNumber()
 	if err := decoder.Decode(plan); err != nil {
 		return rerunMatrixJob{}, &terminalPlanningError{cause: fmt.Errorf("decode matrix plan for WorkflowJob %q in WorkflowRun %q: %w", job.Name, run.Name, err)}

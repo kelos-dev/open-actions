@@ -1395,7 +1395,7 @@ func githubStatusTestControllers(t *testing.T, publish http.HandlerFunc, statusH
 		if err := controllerutil.SetControllerReference(run, job, scheme); err != nil {
 			t.Fatal(err)
 		}
-		plan := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: childName(job.Name, "plan"), Namespace: job.Namespace}}
+		plan := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: childName(job.Name, "plan"), Namespace: job.Namespace}, Immutable: pointerTo(true), Data: map[string]string{jobPlanKey: "{}"}}
 		if err := controllerutil.SetControllerReference(job, plan, scheme); err != nil {
 			t.Fatal(err)
 		}

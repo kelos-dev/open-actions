@@ -220,15 +220,17 @@ func (grant oidcGrant) authorize(ctx context.Context, reader client.Reader, logg
 	if !slices.ContainsFunc(pod.Status.ContainerStatuses, func(s corev1.ContainerStatus) bool { return s.Name == runner.ContainerName && s.State.Running != nil }) {
 		return deny("runner_inactive")
 	}
-	config := &corev1.ConfigMap{}
-	key.Name = childName(job.Name, "plan")
-	if err := reader.Get(ctx, key, config); err != nil {
-		return nil, nil, fmt.Errorf("get ConfigMap %q: %w", key.Name, err)
+	config, data, err := readJobPlan(ctx, reader, job)
+	if err != nil {
+		if jobPlanUnavailable(err) {
+			return deny("plan_mismatch")
+		}
+		return nil, nil, err
 	}
-	if string(config.UID) != grant.PlanUID || !metav1.IsControlledBy(config, job) || config.Immutable == nil || !*config.Immutable {
+	if grant.PlanUID == "" || string(config.UID) != grant.PlanUID {
 		return deny("plan_mismatch")
 	}
-	plan, err := runner.DecodePlan([]byte(config.Data[jobPlanKey]))
+	plan, err := runner.DecodePlan([]byte(data))
 	if err != nil || !plan.IDTokenWrite {
 		return deny("permission_missing")
 	}

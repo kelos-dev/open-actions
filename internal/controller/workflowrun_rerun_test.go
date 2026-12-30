@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 const deferredRerunWorkflow = `name: Deferred rerun
@@ -109,7 +110,8 @@ func newDeferredRerunFixture(t *testing.T, data string) *deferredRerunFixture {
 	if err := coordinationv1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
-	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&actionsv1alpha1.WorkflowRun{}, &actionsv1alpha1.WorkflowJob{}).WithObjects(root, project, secret).Build()
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&actionsv1alpha1.WorkflowRun{}, &actionsv1alpha1.WorkflowJob{}).WithObjects(root, project, secret).
+		WithInterceptorFuncs(interceptor.Funcs{Create: createWithJobUID}).Build()
 	f := &deferredRerunFixture{t: t, root: root, reconciler: &WorkflowRunReconciler{Client: c, APIReader: c, GitHub: github, GitHubAPIBase: server.URL, GitHubServerURL: "https://github.example", ActionCloneBaseURL: "https://github.example"}}
 	f.reconcile(root)
 	return f

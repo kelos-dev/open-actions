@@ -559,16 +559,12 @@ func (r *RunnerReconciler) executeWorkflowJob(ctx context.Context, runnerObject 
 		}
 		return true, r.failAssignedWorkflowJob(ctx, workflowJob, "ExecutionStateLost", "The native Job disappeared after creation")
 	}
-	plan := &corev1.ConfigMap{}
-	planKey := client.ObjectKey{Namespace: workflowJob.Namespace, Name: childName(workflowJob.Name, "plan")}
-	if err := r.APIReader.Get(ctx, planKey, plan); err != nil {
-		if apierrors.IsNotFound(err) {
-			return true, r.failAssignedWorkflowJob(ctx, workflowJob, "PlanUnavailable", fmt.Sprintf("Job plan ConfigMap %q is missing", planKey.Name))
+	plan, data, err := readJobPlan(ctx, r.APIReader, workflowJob)
+	if err != nil {
+		if jobPlanUnavailable(err) {
+			return true, r.failAssignedWorkflowJob(ctx, workflowJob, "PlanUnavailable", err.Error())
 		}
-		return false, fmt.Errorf("get job plan ConfigMap %q: %w", planKey.Name, err)
-	}
-	if !metav1.IsControlledBy(plan, workflowJob) {
-		return false, fmt.Errorf("job plan ConfigMap %q is not controlled by WorkflowJob %q", plan.Name, workflowJob.Name)
+		return false, err
 	}
 	if len(workflowJob.Spec.Needs) > 0 {
 		needs := &corev1.ConfigMap{}
@@ -589,7 +585,7 @@ func (r *RunnerReconciler) executeWorkflowJob(ctx context.Context, runnerObject 
 			return true, r.failAssignedWorkflowJob(ctx, workflowJob, "PlanUnavailable", fmt.Sprintf("Needs context ConfigMap %q is invalid: %v", needs.Name, err))
 		}
 	}
-	decodedPlan, err := runner.DecodePlan([]byte(plan.Data[jobPlanKey]))
+	decodedPlan, err := runner.DecodePlan([]byte(data))
 	if err != nil {
 		return true, r.failAssignedWorkflowJob(ctx, workflowJob, "PlanUnavailable", fmt.Sprintf("Job plan ConfigMap %q is invalid: %v", plan.Name, err))
 	}
@@ -1238,6 +1234,7 @@ func (r *RunnerReconciler) buildJob(workflowJob *actionsv1alpha1.WorkflowJob, ru
 			}},
 		},
 	)
+	planName, planKey := jobPlanLocation(workflowJob)
 	podTemplate := corev1.PodTemplateSpec{
 		ObjectMeta: metav1.ObjectMeta{Labels: labels, Annotations: annotations},
 		Spec: corev1.PodSpec{
@@ -1274,7 +1271,10 @@ func (r *RunnerReconciler) buildJob(workflowJob *actionsv1alpha1.WorkflowJob, ru
 				},
 			}},
 			Volumes: []corev1.Volume{
-				{Name: jobPlanVolume, VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: childName(workflowJob.Name, "plan")}}}},
+				{Name: jobPlanVolume, VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+					LocalObjectReference: corev1.LocalObjectReference{Name: planName},
+					Items:                []corev1.KeyToPath{{Key: planKey, Path: jobPlanKey}},
+				}}},
 				{Name: workspaceVolume, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
 			},
 		},
