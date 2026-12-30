@@ -2733,6 +2733,15 @@ same immutable snapshot. Synthetic `workflow_dispatch`, `schedule`, and
 `workflow_call` runs use a bounded generated document containing their inputs,
 schedule, repository identity, and supported event metadata.
 
+When a WorkflowRun plans all its jobs together, the controller can store 2 to
+16 job plans totaling up to 128 KiB in one immutable ConfigMap owned by the
+WorkflowRun. Each runner mounts only its own plan as `job.json`. Single jobs,
+larger groups and runs with deferred planning use one ConfigMap per job.
+Runs that started creating individual plans keep that layout across upgrades.
+Before downgrading to a controller that only reads individual plans, let runs
+with shared plans finish. Such a controller cannot read those plans for
+execution or OIDC authorization.
+
 The controller emits job-plan version 11, and the runner accepts versions 1
 through 11. When a release changes the job-plan version, update every Runner
 `spec.execution.runner.image` to an image that accepts both the installed and

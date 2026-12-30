@@ -595,6 +595,7 @@ func testWorkflowRunPlansPullRequestIntegration(t *testing.T, appTriggered bool)
 	clusterClient := fake.NewClientBuilder().WithScheme(scheme).
 		WithStatusSubresource(&actionsv1alpha1.WorkflowRun{}, &actionsv1alpha1.WorkflowJob{}).
 		WithObjects(project, secret, run).
+		WithInterceptorFuncs(interceptor.Funcs{Create: createWithJobUID}).
 		Build()
 	reconciler := &WorkflowRunReconciler{
 		Client: clusterClient, APIReader: clusterClient, GitHub: github, GitRepository: gitRepository,
@@ -1054,6 +1055,7 @@ func TestWorkflowJobGraphInputValuesReadsPersistedPlan(t *testing.T) {
 	}
 	plan := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: childName(job.Name, "plan"), Namespace: job.Namespace},
+		Immutable:  pointerTo(true),
 		Data:       map[string]string{jobPlanKey: `{"inputs":{"deploy":true}}`},
 	}
 	if err := controllerutil.SetControllerReference(job, plan, scheme); err != nil {
@@ -2575,7 +2577,7 @@ func TestSelectiveRerunObservesOnlyExecutedJobs(t *testing.T) {
 	if err := controllerutil.SetControllerReference(rerun, build, scheme); err != nil {
 		t.Fatal(err)
 	}
-	plan := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: childName(build.Name, "plan"), Namespace: build.Namespace}}
+	plan := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: childName(build.Name, "plan"), Namespace: build.Namespace}, Immutable: pointerTo(true), Data: map[string]string{jobPlanKey: "{}"}}
 	if err := controllerutil.SetControllerReference(build, plan, scheme); err != nil {
 		t.Fatal(err)
 	}
@@ -4046,7 +4048,7 @@ func TestReconcileAllocatesWorkflowRunIdentityBeforeObservingJobs(t *testing.T) 
 			Labels: map[string]string{actionsv1alpha1.LabelWorkflowRunUID: string(run.UID)},
 		},
 	}
-	plan := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: childName(job.Name, "plan"), Namespace: job.Namespace}}
+	plan := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: childName(job.Name, "plan"), Namespace: job.Namespace}, Immutable: pointerTo(true), Data: map[string]string{jobPlanKey: "{}"}}
 	if err := controllerutil.SetControllerReference(job, plan, scheme); err != nil {
 		t.Fatal(err)
 	}
@@ -4093,7 +4095,7 @@ func TestPlannedWorkflowRunIsObservedWithoutPlanningDependencies(t *testing.T) {
 			Name: "build", Namespace: "default", UID: types.UID("job-uid"), Labels: map[string]string{actionsv1alpha1.LabelWorkflowRunUID: string(run.UID)},
 		},
 	}
-	plan := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: childName(job.Name, "plan"), Namespace: job.Namespace}}
+	plan := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: childName(job.Name, "plan"), Namespace: job.Namespace}, Immutable: pointerTo(true), Data: map[string]string{jobPlanKey: "{}"}}
 	if err := controllerutil.SetControllerReference(job, plan, scheme); err != nil {
 		t.Fatal(err)
 	}
@@ -4145,7 +4147,7 @@ func TestPlannedWorkflowRunFailsWhenAChildIsMissing(t *testing.T) {
 	if err := controllerutil.SetControllerReference(run, job, scheme); err != nil {
 		t.Fatal(err)
 	}
-	plan := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: childName(job.Name, "plan"), Namespace: job.Namespace}}
+	plan := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: childName(job.Name, "plan"), Namespace: job.Namespace}, Immutable: pointerTo(true), Data: map[string]string{jobPlanKey: "{}"}}
 	if err := controllerutil.SetControllerReference(job, plan, scheme); err != nil {
 		t.Fatal(err)
 	}
@@ -4443,7 +4445,7 @@ func TestCancelledWaitingWorkflowRunCompletesWithoutAdmission(t *testing.T) {
 	if err := controllerutil.SetControllerReference(current, cleanup, scheme); err != nil {
 		t.Fatal(err)
 	}
-	plan := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: childName(cleanup.Name, "plan"), Namespace: cleanup.Namespace}}
+	plan := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: childName(cleanup.Name, "plan"), Namespace: cleanup.Namespace}, Immutable: pointerTo(true), Data: map[string]string{jobPlanKey: "{}"}}
 	if err := controllerutil.SetControllerReference(cleanup, plan, scheme); err != nil {
 		t.Fatal(err)
 	}
@@ -4607,7 +4609,7 @@ func TestWorkflowRunCountsAssignedJobWithoutReloadingEventSnapshot(t *testing.T)
 			RunnerRef: &corev1.LocalObjectReference{Name: "runner-1"},
 		},
 	}
-	plan := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: childName(job.Name, "plan"), Namespace: job.Namespace}}
+	plan := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: childName(job.Name, "plan"), Namespace: job.Namespace}, Immutable: pointerTo(true), Data: map[string]string{jobPlanKey: "{}"}}
 	if err := controllerutil.SetControllerReference(job, plan, scheme); err != nil {
 		t.Fatal(err)
 	}

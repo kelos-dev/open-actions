@@ -48,17 +48,35 @@ func testIssuer(t *testing.T) *OIDCIssuer {
 }
 
 func TestOIDCIssuer(t *testing.T) {
+	t.Run("per job", func(t *testing.T) { testOIDCIssuer(t, false) })
+	t.Run("packed", func(t *testing.T) { testOIDCIssuer(t, true) })
+}
+
+func testOIDCIssuer(t *testing.T, packed bool) {
 	issuer := testIssuer(t)
 	scheme := runnerTestScheme(t)
 	job := &actionsv1alpha1.WorkflowJob{ObjectMeta: metav1.ObjectMeta{Name: "build", Namespace: "default", UID: "job-uid", Labels: map[string]string{actionsv1alpha1.LabelProjectUID: "project-uid"}}}
+	var owner client.Object = job
+	if packed {
+		run := &actionsv1alpha1.WorkflowRun{ObjectMeta: metav1.ObjectMeta{Name: "ci", Namespace: job.Namespace, UID: "run-uid"}}
+		job.Spec.WorkflowRunRef.Name = run.Name
+		job.Spec.JobID = "build"
+		job.Name = workflowJobNameForPlan(run.Name, job.Spec.JobID, true)
+		job.Labels[actionsv1alpha1.LabelWorkflowRunUID] = string(run.UID)
+		if err := controllerutil.SetControllerReference(run, job, scheme); err != nil {
+			t.Fatal(err)
+		}
+		owner = run
+	}
+	planName, planKey := jobPlanLocation(job)
 	native := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: job.Name, Namespace: job.Namespace, UID: "native-uid"}}
-	config := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: childName(job.Name, "plan"), Namespace: job.Namespace, UID: "plan-uid"}, Immutable: pointerTo(true)}
+	config := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: planName, Namespace: job.Namespace, UID: "plan-uid"}, Immutable: pointerTo(true)}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "runner", Namespace: job.Namespace, Labels: map[string]string{actionsv1alpha1.LabelWorkflowJobUID: string(job.UID)}},
 		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{Name: runner.ContainerName, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}}}
 	if err := controllerutil.SetControllerReference(job, native, scheme); err != nil {
 		t.Fatal(err)
 	}
-	if err := controllerutil.SetControllerReference(job, config, scheme); err != nil {
+	if err := controllerutil.SetControllerReference(owner, config, scheme); err != nil {
 		t.Fatal(err)
 	}
 	if err := controllerutil.SetControllerReference(native, pod, scheme); err != nil {
@@ -83,7 +101,16 @@ func TestOIDCIssuer(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		config.Data = map[string]string{jobPlanKey: string(data)}
+		config.Data = map[string]string{planKey: string(data)}
+		if packed {
+			sibling := *plan
+			sibling.IDTokenWrite = !plan.IDTokenWrite
+			other, err := json.Marshal(sibling)
+			if err != nil {
+				t.Fatal(err)
+			}
+			config.Data["sibling-uid"] = string(other)
+		}
 		reader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(job, config, native, pod).WithInterceptorFuncs(interceptorFuncs).Build()
 		mux := http.NewServeMux()
 		issuer.Register(mux, reader, slog.New(slog.NewTextHandler(io.Discard, nil)))

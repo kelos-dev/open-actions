@@ -1025,6 +1025,19 @@ func (r *WorkflowRunReconciler) ensureWorkflowJobs(ctx context.Context, run *act
 		existingByJobID[existing.Spec.JobID] = existing
 	}
 
+	pack := canPackJobPlans(run, plannedJobs, existingByJobID)
+	var packed *corev1.ConfigMap
+	if pack {
+		packed = &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      packedJobPlanName(run.Name),
+				Namespace: run.Namespace,
+				Labels:    map[string]string{actionsv1alpha1.LabelWorkflowRunUID: string(run.UID)},
+			},
+			Immutable: pointerTo(true),
+			Data:      make(map[string]string, len(plannedJobs)),
+		}
+	}
 	for _, item := range plannedJobs {
 		id := item.id
 		labels := workflowJobLabels(run, project, id)
@@ -1034,7 +1047,7 @@ func (r *WorkflowRunReconciler) ensureWorkflowJobs(ctx context.Context, run *act
 		}
 		workflowJob := &actionsv1alpha1.WorkflowJob{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:        workflowJobName(run.Name, id),
+				Name:        workflowJobNameForPlan(run.Name, id, pack),
 				Namespace:   run.Namespace,
 				Labels:      labels,
 				Annotations: annotations,
@@ -1074,9 +1087,20 @@ func (r *WorkflowRunReconciler) ensureWorkflowJobs(ctx context.Context, run *act
 			workflowJob = existing
 		}
 
-		if err := r.ensurePlanConfigMap(ctx, workflowJob, item.plan); err != nil {
+		if hasPackedJobPlan(workflowJob) != pack {
+			return &terminalPlanningError{cause: fmt.Errorf("WorkflowJob %q has a conflicting plan layout in WorkflowRun %q", workflowJob.Name, run.Name)}
+		}
+		if pack {
+			if workflowJob.UID == "" {
+				return &terminalPlanningError{cause: fmt.Errorf("WorkflowJob %q has no UID", workflowJob.Name)}
+			}
+			packed.Data[string(workflowJob.UID)] = item.plan
+		} else if err := r.ensurePlanConfigMap(ctx, workflowJob, item.plan); err != nil {
 			return err
 		}
+	}
+	if pack {
+		return r.ensureWorkflowOwnedConfigMap(ctx, run, packed)
 	}
 	return nil
 }
@@ -1874,7 +1898,7 @@ func (r *WorkflowRunReconciler) ensureWorkflowPlan(ctx context.Context, run *act
 			Immutable: pointerTo(true),
 			Data:      map[string]string{deferredJobPlanKey: string(data)},
 		}
-		if err := r.ensureWorkflowOwnedConfigMap(ctx, run, configMap, deferredJobPlanKey); err != nil {
+		if err := r.ensureWorkflowOwnedConfigMap(ctx, run, configMap); err != nil {
 			return err
 		}
 	}
@@ -1892,7 +1916,7 @@ func (r *WorkflowRunReconciler) ensureWorkflowPlan(ctx context.Context, run *act
 		Immutable: pointerTo(true),
 		Data:      map[string]string{workflowPlanKey: string(data)},
 	}
-	if err := r.ensureWorkflowOwnedConfigMap(ctx, run, configMap, workflowPlanKey); err != nil {
+	if err := r.ensureWorkflowOwnedConfigMap(ctx, run, configMap); err != nil {
 		return err
 	}
 	if run.Annotations[actionsv1alpha1.AnnotationWorkflowPlan] == configMap.Name {
@@ -1906,7 +1930,7 @@ func (r *WorkflowRunReconciler) ensureWorkflowPlan(ctx context.Context, run *act
 	return r.Patch(ctx, run, client.MergeFrom(before))
 }
 
-func (r *WorkflowRunReconciler) ensureWorkflowOwnedConfigMap(ctx context.Context, run *actionsv1alpha1.WorkflowRun, desired *corev1.ConfigMap, dataKey string) error {
+func (r *WorkflowRunReconciler) ensureWorkflowOwnedConfigMap(ctx context.Context, run *actionsv1alpha1.WorkflowRun, desired *corev1.ConfigMap) error {
 	if err := controllerutil.SetControllerReference(run, desired, r.Scheme()); err != nil {
 		return &terminalPlanningError{cause: err}
 	}
@@ -1918,7 +1942,7 @@ func (r *WorkflowRunReconciler) ensureWorkflowOwnedConfigMap(ctx context.Context
 		if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(desired), existing); err != nil {
 			return err
 		}
-		if !metav1.IsControlledBy(existing, run) || existing.Immutable == nil || !*existing.Immutable || existing.Data[dataKey] != desired.Data[dataKey] {
+		if !metav1.IsControlledBy(existing, run) || existing.Immutable == nil || !*existing.Immutable || !maps.Equal(existing.Data, desired.Data) {
 			return &terminalPlanningError{cause: fmt.Errorf("planning ConfigMap %q does not contain the expected immutable data for WorkflowRun %q", existing.Name, run.Name)}
 		}
 	}
@@ -2681,6 +2705,7 @@ func (r *WorkflowRunReconciler) observeWorkflowJobs(ctx context.Context, run *ac
 			}
 		}
 	}
+	plans := jobPlanReader{reader: reader}
 	concurrencyPending := false
 	for index := range jobs.Items {
 		job := &jobs.Items[index]
@@ -2689,20 +2714,10 @@ func (r *WorkflowRunReconciler) observeWorkflowJobs(ctx context.Context, run *ac
 			if condition != nil && condition.Status == metav1.ConditionUnknown {
 				concurrencyPending = true
 			}
-		}
-		if !workflowJobTerminal(job) {
-			plan := &corev1.ConfigMap{}
-			planKey := client.ObjectKey{Namespace: job.Namespace, Name: childName(job.Name, "plan")}
-			planError := ""
-			if err := reader.Get(ctx, planKey, plan); err != nil {
-				if !apierrors.IsNotFound(err) {
-					return ctrl.Result{}, err
+			if _, _, planErr := plans.read(ctx, job); planErr != nil {
+				if !jobPlanUnavailable(planErr) {
+					return ctrl.Result{}, planErr
 				}
-				planError = fmt.Sprintf("WorkflowJob %q is missing its plan ConfigMap", job.Name)
-			} else if !metav1.IsControlledBy(plan, job) {
-				planError = fmt.Sprintf("WorkflowJob %q does not control plan ConfigMap %q", job.Name, plan.Name)
-			}
-			if planError != "" {
 				exists, err := workflowJobRuntimeStateExists(ctx, reader, job)
 				if err != nil {
 					return ctrl.Result{}, err
@@ -2710,7 +2725,7 @@ func (r *WorkflowRunReconciler) observeWorkflowJobs(ctx context.Context, run *ac
 				if exists {
 					waitingForRuntimeState = true
 				} else {
-					lostState = planError
+					lostState = planErr.Error()
 				}
 			}
 		}
@@ -2896,21 +2911,17 @@ func (r *WorkflowRunReconciler) workflowJobGraphInputValues(ctx context.Context,
 		if workflowJobTerminal(job) || strings.TrimSpace(job.Spec.If) == "" && (job.Spec.Concurrency == nil || job.Status.Concurrency != nil) {
 			continue
 		}
-		plan := &corev1.ConfigMap{}
-		key := client.ObjectKey{Namespace: job.Namespace, Name: childName(job.Name, "plan")}
-		if err := r.APIReader.Get(ctx, key, plan); err != nil {
-			if apierrors.IsNotFound(err) {
+		_, data, err := readJobPlan(ctx, r.APIReader, job)
+		if err != nil {
+			if jobPlanUnavailable(err) {
 				continue
 			}
 			return nil, err
 		}
-		if !metav1.IsControlledBy(plan, job) {
-			continue
-		}
 		var decoded struct {
 			Inputs map[string]any `json:"inputs"`
 		}
-		if err := json.Unmarshal([]byte(plan.Data[jobPlanKey]), &decoded); err != nil {
+		if err := json.Unmarshal([]byte(data), &decoded); err != nil {
 			return nil, fmt.Errorf("decode plan for WorkflowJob %q: %w", job.Name, err)
 		}
 		return decoded.Inputs, nil
@@ -3047,6 +3058,10 @@ func (r *WorkflowRunReconciler) reconcileWorkflowJobGraphWithDependencies(ctx co
 				if job.Spec.Matrix != nil {
 					matrix, err := r.workflowJobMatrixExpressionContext(ctx, job)
 					if err != nil {
+						// Observation handles lost plans after cancellation reaches siblings.
+						if jobPlanUnavailable(err) {
+							continue
+						}
 						return err
 					}
 					expressionContext.Values["matrix"] = matrix
@@ -3123,18 +3138,14 @@ func (r *WorkflowRunReconciler) reconcileWorkflowJobGraphWithDependencies(ctx co
 }
 
 func (r *WorkflowRunReconciler) workflowJobMatrixExpressionContext(ctx context.Context, job *actionsv1alpha1.WorkflowJob) (map[string]any, error) {
-	plan := &corev1.ConfigMap{}
-	key := client.ObjectKey{Namespace: job.Namespace, Name: childName(job.Name, "plan")}
-	if err := r.APIReader.Get(ctx, key, plan); err != nil {
+	_, data, err := readJobPlan(ctx, r.APIReader, job)
+	if err != nil {
 		return nil, err
-	}
-	if !metav1.IsControlledBy(plan, job) {
-		return nil, fmt.Errorf("job plan ConfigMap %q is not controlled by WorkflowJob %q", plan.Name, job.Name)
 	}
 	var decoded struct {
 		Matrix map[string]any `json:"matrix"`
 	}
-	if err := json.Unmarshal([]byte(plan.Data[jobPlanKey]), &decoded); err != nil {
+	if err := json.Unmarshal([]byte(data), &decoded); err != nil {
 		return nil, fmt.Errorf("decode plan for WorkflowJob %q: %w", job.Name, err)
 	}
 	return decoded.Matrix, nil
@@ -3838,8 +3849,15 @@ func terminalRun(run *actionsv1alpha1.WorkflowRun) bool {
 }
 
 func workflowJobName(runName, jobID string) string {
+	return workflowJobNameForPlan(runName, jobID, false)
+}
+
+func workflowJobNameForPlan(runName, jobID string, packed bool) string {
 	digest := sha256.Sum256([]byte(runName + "\x00" + jobID))
 	suffix := strings.ToLower(digestEncoding.EncodeToString(digest[:]))[:workflowJobNameDigestLength]
+	if packed {
+		suffix += "-p"
+	}
 	parentPrefix := sanitizeName(runName)
 	childPrefix := sanitizeName(jobID)
 	if childPrefix == "" {

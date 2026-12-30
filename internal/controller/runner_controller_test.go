@@ -166,7 +166,11 @@ func TestRunnerBuildsOwnedJob(t *testing.T) {
 		t.Errorf("container security context = %#v", container.SecurityContext)
 	}
 	if len(job.Spec.Template.Spec.Volumes) != 2 {
-		t.Errorf("volumes = %#v", job.Spec.Template.Spec.Volumes)
+		t.Fatalf("volumes = %#v", job.Spec.Template.Spec.Volumes)
+	}
+	plan := job.Spec.Template.Spec.Volumes[0].ConfigMap
+	if plan.Name != childName(workflowJob.Name, "plan") || !slices.Equal(plan.Items, []corev1.KeyToPath{{Key: "job.json", Path: "job.json"}}) {
+		t.Errorf("plan volume = %#v", plan)
 	}
 }
 
@@ -2205,6 +2209,7 @@ func testExecuteWorkflowJobMintsPlannedTokenPermissions(t *testing.T, oidc bool,
 	}
 	plan := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: childName(workflowJob.Name, "plan"), Namespace: workflowJob.Namespace},
+		Immutable:  pointerTo(true),
 		Data:       map[string]string{jobPlanKey: runnerControllerPlanData(t, map[string]string{"issues": "write", "statuses": "read"}, steps...)},
 	}
 	if err := controllerutil.SetControllerReference(workflowJob, plan, scheme); err != nil {
@@ -2445,6 +2450,7 @@ func TestMissingNeedsContextFailsAssignedWorkflowJob(t *testing.T) {
 	}
 	plan := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: childName(workflowJob.Name, "plan"), Namespace: workflowJob.Namespace},
+		Immutable:  pointerTo(true),
 		Data:       map[string]string{jobPlanKey: runnerControllerPlanData(t, map[string]string{"issues": "write"})},
 	}
 	if err := controllerutil.SetControllerReference(workflowJob, plan, scheme); err != nil {
@@ -2500,6 +2506,7 @@ func TestPlanReadUsesLiveReader(t *testing.T) {
 	}
 	plan := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: childName(workflowJob.Name, "plan"), Namespace: workflowJob.Namespace},
+		Immutable:  pointerTo(true),
 		Data:       map[string]string{jobPlanKey: runnerControllerPlanData(t, map[string]string{"issues": "write"})},
 	}
 	if err := controllerutil.SetControllerReference(workflowJob, plan, scheme); err != nil {
